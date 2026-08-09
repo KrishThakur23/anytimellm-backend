@@ -150,7 +150,8 @@ async def handle_incoming_unified_message(
                                 business_id=biz.id,
                                 phone=customer_phone,
                                 text=message_body,
-                                db=db
+                                db=db,
+                                meta_message_id=echo_msg.get("id")
                             )
                     continue
                     
@@ -302,7 +303,8 @@ async def handle_incoming_whatsapp_message(
                                 business_id=business_id,
                                 phone=customer_phone,
                                 text=message_body,
-                                db=db
+                                db=db,
+                                meta_message_id=echo_msg.get("id")
                             )
                     continue
                     
@@ -514,10 +516,23 @@ async def process_outgoing_echo_event(
     business_id: UUID,
     phone: str,
     text: str,
-    db: Session
+    db: Session,
+    meta_message_id: Optional[str] = None
 ):
-    """Processes an outgoing message echo event. Logs the message as 'agent' without invoking the AI graph."""
+    """
+    Processes an outgoing message echo event (Coexistence). 
+    Logs the message as 'agent' from the mobile WhatsApp Business app and pauses the AI agent to avoid collisions.
+    """
     try:
+        from datetime import datetime
+        
+        # Deduplication check
+        if meta_message_id:
+            existing_msg = db.query(Message).filter(Message.meta_message_id == meta_message_id).first()
+            if existing_msg:
+                print(f"[WEBHOOK ECHO DEDUPLICATOR] Duplicate echo detected: {meta_message_id}. Skipping.")
+                return
+
         # 1. Get or create Customer
         customer = (
             db.query(Customer)
@@ -559,15 +574,22 @@ async def process_outgoing_echo_event(
             # Log conversion event
             log_conversion_event(db, business_id, "First Conversation")
 
-        # 3. Log the message to DB as 'agent'
+        # 3. Log the echo message to DB as 'agent'
         agent_msg = Message(
             conversation_id=conversation.id,
             sender="agent",
-            content=text
+            content=text,
+            meta_message_id=meta_message_id
         )
         db.add(agent_msg)
+        
+        # 4. Set Coexistence AI Pause (Human takeover via WhatsApp Business Mobile App)
+        conversation.is_ai_paused = True
+        conversation.ai_pause_reason = "mobile_app_takeover"
+        conversation.ai_paused_at = datetime.utcnow()
+        
         db.commit()
-        print(f"[WEBHOOK PROCESS ECHO] Successfully logged outgoing echo message to DB (Conversation ID: {conversation.id})")
+        print(f"[WEBHOOK PROCESS ECHO] Successfully logged mobile app echo message and activated AI pause (Conversation ID: {conversation.id})")
         
         # Publish real-time event to refresh front-end UI
         from app.services.pubsub import chat_pubsub

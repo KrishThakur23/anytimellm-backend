@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     # Meta App Credentials for Embedded Signup Oauth
     META_APP_ID: str = Field(default="")
     META_APP_SECRET: str = Field(default="")
+    META_CONFIG_ID: str = Field(default="")
     META_WEBHOOK_VERIFY_TOKEN: str = Field(default="anytimellm_global_webhook_verify_token")
     
 
