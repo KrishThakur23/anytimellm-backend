@@ -297,7 +297,7 @@ def get_meta_status(
     phone_number_id = biz.api_settings.get("meta_phone_number_id")
     setup_status = biz.api_settings.get("whatsapp_setup_status")
     
-    if provider == "meta" or waba_id:
+    if provider == "meta" and (waba_id or phone_number_id):
         if not setup_status:
             setup_status = "fully_connected" if phone_number_id else "portfolio_created"
 
@@ -314,6 +314,38 @@ def get_meta_status(
         )
         
     return MetaStatusResponse(connected=False, status="not_connected")
+
+@router.post("/meta/disconnect")
+@router.post("/disconnect")
+def disconnect_whatsapp(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """
+    Disconnects WhatsApp channel and clears all associated credentials and setup status.
+    """
+    biz = db.query(Business).filter(Business.id == current_user.business_id).first()
+    if not biz:
+        raise HTTPException(status_code=404, detail="Business not found.")
+        
+    updated = dict(biz.api_settings or {})
+    updated["whatsapp_provider"] = "mock"
+    updated.pop("meta_phone_number_id", None)
+    updated.pop("meta_waba_id", None)
+    updated.pop("meta_access_token", None)
+    updated.pop("meta_display_name", None)
+    updated.pop("whatsapp_setup_status", None)
+    updated.pop("coexistence_enabled", None)
+    updated.pop("portfolio_created_at", None)
+    
+    biz.api_settings = updated
+    from sqlalchemy.orm.attributes import flag_modified
+    flag_modified(biz, "api_settings")
+    db.commit()
+    db.refresh(biz)
+    
+    logger.info(f"WhatsApp disconnected successfully for business ID: {biz.id} ({biz.name})")
+    return {"status": "success", "message": "WhatsApp disconnected successfully"}
 
 @router.get("/meta/config")
 def get_meta_config(

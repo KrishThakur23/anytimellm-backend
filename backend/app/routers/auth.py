@@ -198,7 +198,10 @@ def update_business_settings(
         if payload:  # If there are remaining fields to update in api_settings
             settings_data = dict(biz.api_settings or {})
             for k, v in payload.items():
-                settings_data[k] = v
+                if v is None:
+                    settings_data.pop(k, None)
+                else:
+                    settings_data[k] = v
             biz.api_settings = settings_data
             from sqlalchemy.orm.attributes import flag_modified
             flag_modified(biz, "api_settings")
