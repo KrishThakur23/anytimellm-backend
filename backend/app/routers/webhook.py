@@ -586,7 +586,8 @@ async def process_outgoing_echo_event(
         # 4. Set Coexistence AI Pause (Human takeover via WhatsApp Business Mobile App)
         conversation.is_ai_paused = True
         conversation.ai_pause_reason = "mobile_app_takeover"
-        conversation.ai_paused_at = datetime.utcnow()
+        from datetime import timezone
+        conversation.ai_paused_at = datetime.now(timezone.utc)
         
         db.commit()
         print(f"[WEBHOOK PROCESS ECHO] Successfully logged mobile app echo message and activated AI pause (Conversation ID: {conversation.id})")
@@ -650,8 +651,8 @@ async def process_status_sent_event(
             log_conversion_event(db, business_id, "First Conversation")
 
         # 3. Check for recently logged agent messages to avoid duplicating our own outbound dashboard replies
-        from datetime import datetime, timedelta
-        recent_cutoff = datetime.utcnow() - timedelta(seconds=60)
+        from datetime import datetime, timedelta, timezone
+        recent_cutoff = datetime.now(timezone.utc) - timedelta(seconds=60)
         
         recent_agent_msg = (
             db.query(Message)

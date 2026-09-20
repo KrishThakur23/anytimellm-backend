@@ -16,7 +16,8 @@ def check_subscription_expiry(db: Session, business_id: UUID) -> Subscription:
     All workspaces default to active status.
     """
     sub = db.query(Subscription).filter(Subscription.business_id == business_id).first()
-    now = datetime.utcnow()
+    from datetime import timezone
+    now = datetime.now(timezone.utc)
     
     if not sub:
         sub = Subscription(
@@ -29,11 +30,18 @@ def check_subscription_expiry(db: Session, business_id: UUID) -> Subscription:
         db.refresh(sub)
         return sub
 
-    if sub.plan_type == "TRIAL":
-        sub.plan_type = "STARTER"
-        sub.status = "active"
-        db.commit()
-        db.refresh(sub)
+    if sub.status == "past_due" and sub.updated_at:
+        # Check if 24-hour grace period has passed
+        compare_time = datetime.now(timezone.utc)
+        if sub.updated_at.tzinfo:
+            from datetime import timezone
+            compare_time = datetime.now(timezone.utc)
+            
+        if (compare_time - sub.updated_at) > timedelta(hours=24):
+            sub.status = "expired"
+            sub.subscription_status_reason = "grace_period_ended"
+            db.commit()
+            db.refresh(sub)
 
     return sub
 
@@ -88,8 +96,7 @@ def check_document_limit(db: Session, business_id: UUID) -> bool:
 
 def check_conversation_limit(db: Session, business_id: UUID) -> bool:
     """
-    Checks if the business can start/continue a conversation based on the 24-hour limit logic.
-    (Currently simplified to absolute count for MVP, but should evaluate unique customers within 24h).
+    Checks if the business can start/continue a conversation based on the 30-day active customers logic.
     """
     ent = get_business_entitlements(db, business_id)
     max_convos = ent.get("max_conversations", 0)
@@ -99,7 +106,8 @@ def check_conversation_limit(db: Session, business_id: UUID) -> bool:
         
     # We define a 'conversation' conceptually as unique customers interacted with in the last 30 days
     # (In a full implementation, you'd calculate rolling 30-day active customers)
-    thirty_days_ago = datetime.utcnow() - timedelta(days=30)
+    from datetime import timezone
+    thirty_days_ago = datetime.now(timezone.utc) - timedelta(days=30)
     current_convos = (
         db.query(func.count(func.distinct(Conversation.customer_id)))
         .filter(Conversation.business_id == business_id)

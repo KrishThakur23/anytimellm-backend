@@ -58,7 +58,7 @@ async def exchange_meta_auth_code(
     handles two-stage onboarding (portfolio_created vs fully_connected), subscribes 
     the Tech Provider App to the client's WABA webhooks, and activates Coexistence.
     """
-    from datetime import datetime
+    from datetime import datetime, timezone
     biz = db.query(Business).filter(Business.id == current_user.business_id).first()
     if not biz:
         raise HTTPException(status_code=404, detail="Business workspace context not found.")
@@ -83,7 +83,7 @@ async def exchange_meta_auth_code(
             "wa_verify_token": biz.api_settings.get("wa_verify_token") or f"anytimellm_verify_{biz.id.hex[:12]}",
             "coexistence_enabled": True,
             "whatsapp_setup_status": setup_status,
-            "portfolio_created_at": biz.api_settings.get("portfolio_created_at") or datetime.utcnow().isoformat()
+            "portfolio_created_at": biz.api_settings.get("portfolio_created_at") or datetime.now(timezone.utc).isoformat()
         }
         
         # Deactivate any other business that is currently linked to the same phone number
@@ -237,14 +237,14 @@ async def exchange_meta_auth_code(
             # Populate production values with Coexistence enabled
             meta_settings = {
                 "whatsapp_provider": "meta",
-                "meta_access_token": user_access_token,
+                "meta_access_token": settings.META_WA_ACCESS_TOKEN,
                 "meta_phone_number_id": phone_number_id,
                 "meta_waba_id": waba_id,
                 "meta_display_name": display_name,
                 "wa_verify_token": biz.api_settings.get("wa_verify_token") or f"anytimellm_verify_{biz.id.hex[:12]}",
                 "coexistence_enabled": True,
                 "whatsapp_setup_status": setup_status,
-                "portfolio_created_at": biz.api_settings.get("portfolio_created_at") or datetime.utcnow().isoformat()
+                "portfolio_created_at": biz.api_settings.get("portfolio_created_at") or datetime.now(timezone.utc).isoformat()
             }
             
             # Deactivate any other business that is currently linked to the same phone number

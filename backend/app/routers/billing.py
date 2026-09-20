@@ -95,7 +95,8 @@ async def receive_billing_webhook(
                     sub.subscription_status_reason = "payment_failed"
                     webhook_event.status = "processed"
                     
-                webhook_event.processed_at = datetime.utcnow()
+                from datetime import timezone
+                webhook_event.processed_at = datetime.now(timezone.utc)
                 db.commit()
         except Exception as e:
             db.rollback()
@@ -120,22 +121,9 @@ def get_subscription_status(
     if not sub:
         raise HTTPException(status_code=404, detail="Subscription not found.")
         
-    # Calculate remaining trial days
-    trial_days_left = 0
-    if sub.plan_type == "TRIAL" and sub.trial_end_date:
-        trial_end = sub.trial_end_date
-        now = datetime.utcnow()
-        if trial_end.tzinfo:
-            from datetime import timezone
-            now = datetime.now(timezone.utc).astimezone(trial_end.tzinfo)
-        delta = (trial_end - now).days
-        trial_days_left = max(0, delta)
-        
     return {
         "plan_type": sub.plan_type,
         "status": sub.status,
-        "trial_end_date": sub.trial_end_date,
-        "trial_days_left": trial_days_left,
         "subscription_end_date": sub.subscription_end_date
     }
 
@@ -159,7 +147,7 @@ def upgrade_subscription(
     if not sub:
         sub = Subscription(
             business_id=current_user.business_id,
-            plan_type="TRIAL",
+            plan_type="STARTER",
             status="active"
         )
         db.add(sub)
@@ -172,10 +160,10 @@ def upgrade_subscription(
     sub.plan_type = plan
     sub.status = "active"
     sub.subscription_status_reason = "paid"
-    sub.trial_end_date = None # Clear trial dates if they exist
-    sub.trial_start_date = None
+
     
-    now = datetime.utcnow()
+    from datetime import timezone
+    now = datetime.now(timezone.utc)
     sub.subscription_start_date = now
     sub.subscription_end_date = now + timedelta(days=30)
     

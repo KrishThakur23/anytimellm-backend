@@ -85,8 +85,8 @@ def get_business_stats(
         .scalar() or 0
     )
     
-    from datetime import datetime, timedelta
-    cutoff_24h = datetime.utcnow() - timedelta(hours=24)
+    from datetime import datetime, timedelta, timezone
+    cutoff_24h = datetime.now(timezone.utc) - timedelta(hours=24)
     active_convs = db.query(Conversation).filter(Conversation.business_id == business_id, Conversation.status == "active").all()
     followups_due = 0
     for conv in active_convs:
@@ -101,7 +101,7 @@ def get_business_stats(
         if not has_recent_agent:
             followups_due += 1
             
-    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     confirmed_orders_today = db.query(Order).filter(
         Order.business_id == business_id,
         Order.status == "confirmed",
@@ -599,7 +599,8 @@ async def send_manual_chat_reply(
         # Set manual takeover pause status & metadata
         conv.is_ai_paused = True
         conv.ai_pause_reason = "human_takeover"
-        conv.ai_paused_at = datetime.utcnow()
+        from datetime import timezone
+        conv.ai_paused_at = datetime.now(timezone.utc)
         
         db.commit()
         db.refresh(new_msg)

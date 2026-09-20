@@ -127,9 +127,6 @@ class User(Base):
     
     business: Mapped["Business"] = relationship(back_populates="users")
 
-    @property
-    def trial_expired(self) -> bool:
-        return False
 
 # --- Billing & Subscription Models ---
 
@@ -141,8 +138,6 @@ class Subscription(Base):
     plan_type: Mapped[str] = mapped_column(String(50), default="STARTER") # STARTER, GROWTH, ENTERPRISE
     status: Mapped[str] = mapped_column(String(50), default="active") # active, pending_payment, past_due, canceled, expired, suspended
     subscription_status_reason: Mapped[Optional[str]] = mapped_column(String(100), nullable=True) # expired_trial, payment_failed, etc.
-    trial_start_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
-    trial_end_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     subscription_start_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     subscription_end_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
@@ -176,16 +171,6 @@ class PlanEntitlement(Base):
     max_users: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow, onupdate=datetime.utcnow)
-
-
-class TrialClaim(Base):
-    __tablename__ = "trial_claims"
-    
-    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    business_phone: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True)
-    whatsapp_number: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True)
-    domain: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
-    claimed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
 
 
 class ConversionEvent(Base):

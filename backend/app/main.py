@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import logging
 import os
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import Limiter, _rate_limit_exceeded_handler
@@ -97,7 +97,6 @@ async def lifespan(app: FastAPI):
             conn.execute(text("""
                 INSERT INTO plan_entitlements (plan_type, max_documents, max_conversations, max_agents, max_products, max_integrations, max_users, created_at, updated_at)
                 VALUES 
-                    ('TRIAL', 20, 500, 1, 50, 2, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
                     ('STARTER', 20, 500, 1, 50, 2, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
                     ('GROWTH', 100, 3000, 3, 500, 5, 5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
                     ('ENTERPRISE', -1, -1, -1, -1, -1, -1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
@@ -106,25 +105,25 @@ async def lifespan(app: FastAPI):
             conn.commit()
             
         logger.info("Database migration check and indexing completed successfully.")
-        
-        # Start background jobs
-        try:
-            from apscheduler.schedulers.asyncio import AsyncIOScheduler
-            from app.services.billing_jobs import sweep_expired_subscriptions, generate_daily_usage_snapshots, retry_failed_webhooks
-            
-            scheduler = AsyncIOScheduler()
-            scheduler.add_job(sweep_expired_subscriptions, 'interval', hours=1)
-            scheduler.add_job(retry_failed_webhooks, 'interval', minutes=15)
-            scheduler.add_job(generate_daily_usage_snapshots, 'cron', hour=0, minute=5)
-            scheduler.start()
-            logger.info("Background jobs started successfully.")
-        except Exception as e:
-            logger.error(f"Failed to start background scheduler: {e}")
-            
     except Exception as migration_error:
         logger.warning(f"Database migration check skipped or failed: {migration_error}")
     except Exception as e:
         logger.error(f"Failed database table creation: {e}. Please ensure PostgreSQL is running.")
+        
+    # Start background jobs
+    try:
+        from apscheduler.schedulers.asyncio import AsyncIOScheduler
+        from app.services.billing_jobs import sweep_expired_subscriptions, generate_daily_usage_snapshots, retry_failed_webhooks
+        
+        scheduler = AsyncIOScheduler()
+        scheduler.add_job(sweep_expired_subscriptions, 'interval', hours=1)
+        scheduler.add_job(retry_failed_webhooks, 'interval', minutes=15)
+        scheduler.add_job(generate_daily_usage_snapshots, 'cron', hour=0, minute=5)
+        scheduler.start()
+        logger.info("Background jobs started successfully.")
+    except Exception as e:
+        logger.error(f"Failed to start background scheduler: {e}")
+        
     yield
 
 app = FastAPI(
@@ -159,11 +158,24 @@ async def security_and_logging_middleware(request: Request, call_next):
     query = request.url.query
     method = request.method
     
-    # Enforce global payload size limit
+    # Enforce global payload size limit via header
     content_length = request.headers.get('content-length')
     if content_length and int(content_length) > MAX_BODY_SIZE:
         logger.warning(f"Rejected oversized payload: {content_length} bytes from {request.client.host}")
         return JSONResponse(status_code=413, content={"detail": "Payload too large."})
+
+    # Wrap receive to enforce payload limit on streamed chunks
+    receive_ = request.receive
+    bytes_received = 0
+    async def receive_with_limit():
+        nonlocal bytes_received
+        message = await receive_()
+        if message.get("type") == "http.request":
+            bytes_received += len(message.get("body", b""))
+            if bytes_received > MAX_BODY_SIZE:
+                raise HTTPException(status_code=413, detail="Payload too large.")
+        return message
+    request._receive = receive_with_limit
 
     print(f"\n>>> [REQUEST START] {method} {path}" + (f"?{query}" if query else ""))
     try:
