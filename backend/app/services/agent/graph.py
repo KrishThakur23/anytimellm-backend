@@ -9,7 +9,7 @@ from app.config import settings
 from app.database import SessionLocal
 from app.models import Business
 from app.services.agent.state import AgentState
-from app.services.agent import tools as real_tools
+from app.services.agent import business_tools, tools as real_tools
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,7 @@ def query_catalog_sql_tool(search_query: str) -> str:
 
 @tool
 def place_order_tool(order_items_json: str) -> str:
-    """Place an order or book an appointment for catalog items. The items parameter must be a JSON array, e.g. '[{"name": "Burger", "quantity": 2}]'."""
+    """Place an order for catalog items. The items parameter must be a JSON array, e.g. '[{"name": "Burger", "quantity": 2}]'."""
     return ""
 
 @tool
@@ -187,6 +187,8 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
     business_name = "AnytimeLLM Client"
     system_prompt = "You are a helpful, professional business AI assistant. You have tools to search catalog databases, retrieve document files, and place customer orders."
     b_type = "dining"
+    extra_tools, notes = [], []
+    can_book_times = False
     try:
         import uuid
         biz_uuid = uuid.UUID(state["business_id"]) if isinstance(state["business_id"], str) else state["business_id"]
@@ -194,18 +196,21 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
         if business:
             business_name = business.name
             system_prompt = business.api_settings.get("system_prompt", system_prompt)
-            b_type = business.business_type or "dining"
+            b_type = (business.business_type or "dining").lower()
+            extra_tools, notes = business_tools.for_business(db, business)
+            can_book_times = business_tools.check_availability_tool in extra_tools
     except Exception as e:
         logger.error(f"Error querying business settings: {e}")
     finally:
         db.close()
 
     # Build type-specific descriptions
-    place_tool_desc = (
-        "To place orders or reserve catalog items, use place_order_tool. Once placed, always state clearly: 'Order placed' or 'Order placed successfully'."
-        if b_type != "salon" else
-        "To book service slots or appointments, use place_order_tool. Once booked, always state clearly: 'Appointment booked' or 'Appointment booked successfully'."
-    )
+    if can_book_times:
+        place_tool_desc = "To order products, use place_order_tool. Once placed, always state clearly: 'Order placed'. Appointments and reservations are booked differently, as explained below."
+    elif b_type == "salon":
+        place_tool_desc = "To request an appointment, use place_order_tool with a 'date' and 'time_slot' on each item. You can't see the calendar, so never say that a time is free or booked. Say that the request was sent and that the business will confirm the time."
+    else:
+        place_tool_desc = "To place orders or reserve catalog items, use place_order_tool. Once placed, always state clearly: 'Order placed' or 'Order placed successfully'. You can't see a calendar, so if a customer wants a certain time, say that the business will confirm it."
     cancel_tool_desc = (
         "To cancel a specific order, use cancel_order_tool. Always call get_customer_orders_tool first to identify the correct order ID. Once cancelled, always state clearly: 'Your order was cancelled' or 'Your order has been cancelled successfully'."
         if b_type != "salon" else
@@ -236,12 +241,13 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
         f"8. CRITICAL: Avoid meta-talk like 'Based on the retrieved document...', 'I have searched...', or 'According to the file...'. Respond directly and conversationally.\n"
         f"9. CRITICAL: If you do not have enough information to answer the question, state that politely or ask for clarification, rather than summarizing your search attempts.\n"
         f"10. CRITICAL: You must remain strictly on-topic and focus only on the business, store catalog, menu, services, opening hours, policies, or placing/cancelling orders/appointments. If the customer asks random, off-topic, or irrelevant questions (such as video games, sports, general knowledge, math, coding, personal chat, or opinions about other topics), politely decline to answer, state that you can only assist with store-related inquiries, and steer them back to your business offerings."
+        + "".join(f"\n{number}. {note}" for number, note in enumerate(notes, start=11))
     )
     
     sys_msg = SystemMessage(content=full_prompt)
     
     llm = get_llm()
-    llm_with_tools = llm.bind_tools(tools_list)
+    llm_with_tools = llm.bind_tools(tools_list + extra_tools)
     
     # Run model
     response = llm_with_tools.invoke([sys_msg] + list(state["messages"]))
@@ -281,7 +287,12 @@ def execute_tools_node(state: AgentState) -> Dict[str, Any]:
         logger.info(f"Invoking tool {tool_name} with arguments: {arguments}")
         
         # Enforce multi-tenancy by using state variables directly rather than LLM parameters
-        if tool_name == "query_vector_store_tool":
+        if tool_name in business_tools.TOOLS:
+            tool_messages.append(business_tools.run(
+                tool_name, arguments, call_id, state["business_id"], state["customer_id"]
+            ))
+            continue
+        elif tool_name == "query_vector_store_tool":
             result = real_tools.query_vector_store_tool(
                 query=arguments.get("query", ""),
                 business_id=state["business_id"]

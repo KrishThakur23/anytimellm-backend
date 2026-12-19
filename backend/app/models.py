@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 from typing import List, Optional
-from sqlalchemy import String, Text, Numeric, Boolean, ForeignKey, DateTime, JSON, Date, Integer
+from sqlalchemy import String, Text, Numeric, Boolean, ForeignKey, DateTime, JSON, Date, Integer, LargeBinary, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.database import Base
 
@@ -13,6 +13,7 @@ class Business(Base):
     api_settings: Mapped[dict] = mapped_column(JSON, default=dict, server_default='{}')
     business_type: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     onboarding_status: Mapped[str] = mapped_column(String(50), default="pending", server_default="'pending'")
+    timezone: Mapped[Optional[str]] = mapped_column(String(64), nullable=True) # IANA name, e.g. 'Asia/Kolkata'
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     
     documents: Mapped[List["Document"]] = relationship(back_populates="business", cascade="all, delete-orphan")
@@ -34,9 +35,20 @@ class Document(Base):
     status: Mapped[str] = mapped_column(String(50), default="pending") # 'pending', 'processing', 'completed', 'failed'
     raw_content: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    file_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True) # None when there is no file to send: web pages and old uploads
+    is_shared: Mapped[bool] = mapped_column(Boolean, default=False, server_default='false') # the assistant may send the file to customers
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     
     business: Mapped["Business"] = relationship(back_populates="documents")
+    file: Mapped[Optional["DocumentFile"]] = relationship(uselist=False, cascade="all, delete-orphan")
+
+
+class DocumentFile(Base):
+    """The uploaded file itself, kept apart so that listing documents doesn't load it."""
+    __tablename__ = "document_files"
+    
+    document_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True)
+    content: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
 
 
 class Catalog(Base):
@@ -60,7 +72,7 @@ class Customer(Base):
     
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True)
-    phone_number: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True) # format: 'whatsapp:+123456789'
+    phone_number: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True) # digits with country code, '<id>@lid' if WhatsApp hides the number, or any name typed in web chat
     name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     metadata_: Mapped[dict] = mapped_column(JSON, default=dict, server_default='{}')
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
@@ -95,7 +107,8 @@ class Message(Base):
     conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
     sender: Mapped[str] = mapped_column(String(50), nullable=False) # 'customer' or 'agent'
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    meta_message_id: Mapped[Optional[str]] = mapped_column(String(255), unique=True, nullable=True)
+    # '<business id>:<WhatsApp message id>'. The column keeps its old name so existing databases need no migration.
+    external_message_id: Mapped[Optional[str]] = mapped_column("meta_message_id", String(255), unique=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
     
     conversation: Mapped["Conversation"] = relationship(back_populates="messages")
@@ -113,6 +126,110 @@ class Order(Base):
     
     business: Mapped["Business"] = relationship(back_populates="orders")
     customer: Mapped["Customer"] = relationship(back_populates="orders")
+    booking: Mapped[Optional["Booking"]] = relationship(back_populates="order", uselist=False, cascade="all, delete-orphan")
+
+
+# --- Calendar ---
+# Calendar times are the business's own clock time, stored without a zone.
+
+class CalendarSettings(Base):
+    __tablename__ = "calendar_settings"
+    
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), primary_key=True)
+    hours: Mapped[dict] = mapped_column(JSON, default=dict) # {"mon": [["10:00", "20:00"]]}. A missing day is closed.
+    closed_dates: Mapped[list] = mapped_column(JSON, default=list) # ["2026-12-25"]
+    appointment_minutes: Mapped[int] = mapped_column(Integer, default=30) # for services without their own length
+    feed_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True) # iCal link to copy classes from. Anyone who has it can read that calendar.
+    feed_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    feed_synced_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    feed_error: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    default_places: Mapped[Optional[int]] = mapped_column(Integer, nullable=True) # places in a class. None means customers can't book them.
+    class_places: Mapped[dict] = mapped_column(JSON, default=dict) # {"Spin": 12}, for classes that differ from the default
+
+
+class Bookable(Base):
+    """A person, table or room that customers can book."""
+    __tablename__ = "bookables"
+    
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    details: Mapped[Optional[str]] = mapped_column(String(255), nullable=True) # e.g. 'Senior stylist' or 'Window table, seats 2'
+    hours: Mapped[Optional[dict]] = mapped_column(JSON(none_as_null=True), nullable=True) # None means the business's hours
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True) # False once removed, so that its bookings stay
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class ClassSession(Base):
+    """One class or event, copied from the business's linked calendar."""
+    __tablename__ = "class_sessions"
+    __table_args__ = (UniqueConstraint("business_id", "source_key"),)
+    
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True)
+    source_key: Mapped[str] = mapped_column(String(64), nullable=False) # stays the same when the class is moved or renamed
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    location: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    starts_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    ends_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    all_day: Mapped[bool] = mapped_column(Boolean, default=False)
+    is_removed: Mapped[bool] = mapped_column(Boolean, default=False) # gone from the linked calendar, but people had booked it
+
+
+class Booking(Base):
+    """Time taken in the calendar, by a customer's order or, without an order, by the owner."""
+    __tablename__ = "bookings"
+    
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), nullable=True, unique=True)
+    # One of these two is set: a person, table or room, or a place in a class.
+    bookable_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("bookables.id", ondelete="CASCADE"), nullable=True, index=True)
+    class_session_id: Mapped[Optional[uuid.UUID]] = mapped_column(ForeignKey("class_sessions.id", ondelete="CASCADE"), nullable=True, index=True)
+    starts_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True) # for a class, the time the customer was told
+    ends_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    people: Mapped[int] = mapped_column(Integer, default=1)
+    note: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+    
+    order: Mapped[Optional["Order"]] = relationship(back_populates="booking")
+    bookable: Mapped[Optional["Bookable"]] = relationship()
+    class_session: Mapped[Optional["ClassSession"]] = relationship()
+
+
+# --- Leads ---
+
+class LeadContact(Base):
+    """Someone on the business's team who is told about leads worth at least `min_value`."""
+    __tablename__ = "lead_contacts"
+    
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    phone: Mapped[str] = mapped_column(String(50), nullable=False) # digits with country code, as in Customer.phone_number
+    min_value: Mapped[float] = mapped_column(Numeric(12, 2), default=0)
+
+
+class Lead(Base):
+    __tablename__ = "leads"
+    
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True)
+    customer_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
+    interest: Mapped[str] = mapped_column(Text, nullable=False)
+    value: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    status: Mapped[str] = mapped_column(String(50), default="new") # 'new' or 'contacted'
+    # Copied from the contact, so that the record stays true when contacts change.
+    assigned_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    assigned_phone: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    alerted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    alert_error: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    alert_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_alert_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True) # None when there is nothing to send
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+    
+    customer: Mapped["Customer"] = relationship()
 
 
 class User(Base):

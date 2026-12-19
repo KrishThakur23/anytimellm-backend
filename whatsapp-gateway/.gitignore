@@ -1,0 +1,4 @@
+node_modules/
+.env
+# Saved WhatsApp logins. Anyone holding these files can read and send as the linked numbers.
+data/

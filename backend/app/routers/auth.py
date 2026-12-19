@@ -6,13 +6,15 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, joinedload, selectinload
 from uuid import UUID
 from typing import List
-from datetime import datetime
 
 from sqlalchemy import func
 from app.database import get_db
-from app.models import Business, Catalog, Order, Conversation, Message, Document
+from app.models import Booking, Business, CalendarSettings, Catalog, Order, Conversation, Message, Document
 from app.schemas import BusinessCreate, BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
+from app.services import calendar
+from app.services.conversations import add_agent_message, notify_order_customer, open_whatsapp_conversation, pause_ai
 from app.services.security import get_current_user
+from app.services.whatsapp import send_whatsapp_message, whatsapp_contact
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -303,7 +305,10 @@ def get_business_orders(
     orders = (
         db.query(Order)
         .filter(Order.business_id == business_id)
-        .options(joinedload(Order.customer))
+        .options(
+            joinedload(Order.customer),
+            selectinload(Order.booking).options(joinedload(Booking.bookable), joinedload(Booking.class_session))
+        )
         .order_by(Order.created_at.desc())
         .offset((page - 1) * limit)
         .limit(limit)
@@ -319,7 +324,8 @@ def get_business_orders(
             status=o.status,
             created_at=o.created_at,
             customer_name=o.customer.name if o.customer else "Unknown Customer",
-            customer_phone=o.customer.phone_number if o.customer else "Unknown Phone"
+            customer_phone=o.customer.phone_number if o.customer else "Unknown Phone",
+            booked_for=calendar.say_booking(o.booking) if o.booking else None
         ))
     return {
         "items": out,
@@ -353,89 +359,48 @@ async def update_order_status(
     if not new_status or new_status not in ["pending", "confirmed", "cancelled"]:
         raise HTTPException(status_code=400, detail="Invalid status. Must be pending, confirmed, or cancelled.")
         
-    old_status = order.status
     try:
+        if order.booking:
+            # Cancelling gave the time away, so it can only be taken back if it is still free.
+            calendar.lock(db, business_id)
+            db.refresh(order)
+            if order.status == "cancelled" and new_status != "cancelled":
+                calendar.require_reinstatable(db, db.get(CalendarSettings, business_id), order.booking)
+        old_status = order.status
         order.status = new_status
         db.commit()
-        db.refresh(order)
-        
-        # Notify customer if status changed and it is confirmed or cancelled
-        if new_status != old_status and new_status in ["confirmed", "cancelled"] and order.customer:
-            recipient_phone = order.customer.phone_number
-            if recipient_phone:
-                recipient_phone = recipient_phone.strip()
-                # Get or create active Conversation dynamically checking existing conversations for the customer
-                conversation = (
-                    db.query(Conversation)
-                    .filter(
-                        Conversation.business_id == business_id,
-                        Conversation.customer_id == order.customer_id,
-                        Conversation.status == "active"
-                    )
-                    .order_by(Conversation.created_at.desc())
-                    .first()
-                )
-                if not conversation:
-                    # Look for any recent conversation to determine the channel
-                    recent_conv = (
-                        db.query(Conversation)
-                        .filter(
-                            Conversation.business_id == business_id,
-                            Conversation.customer_id == order.customer_id
-                        )
-                        .order_by(Conversation.created_at.desc())
-                        .first()
-                    )
-                    channel = recent_conv.channel if recent_conv else "whatsapp"
-                    
-                    conversation = Conversation(
-                        business_id=business_id,
-                        customer_id=order.customer_id,
-                        channel=channel,
-                        status="active"
-                    )
-                    db.add(conversation)
-                    db.commit()
-                    db.refresh(conversation)
-
-                # Format notification message content
-                if new_status == "confirmed":
-                    notification_text = f"Your order (ID: {str(order.id)[:8]}) has been confirmed! Thank you for ordering with us."
-                else: # cancelled
-                    notification_text = f"Your order (ID: {str(order.id)[:8]}) has been cancelled."
-                
-                # Log message in database as agent message so it shows in the dashboard chat
-                new_msg = Message(
-                    conversation_id=conversation.id,
-                    sender="agent",
-                    content=notification_text
-                )
-                db.add(new_msg)
-                db.commit()
-                
-                # Send the actual channel message
-                biz = db.query(Business).filter(Business.id == business_id).first()
-                if conversation.channel == "instagram":
-                    from app.services.instagram import send_instagram_message
-                    await send_instagram_message(business=biz, recipient_id=recipient_phone, text=notification_text)
-                else:
-                    from app.services.whatsapp import send_whatsapp_message
-                    await send_whatsapp_message(business=biz, to_phone=recipient_phone, text=notification_text)
-
-        return OrderOut(
-            id=order.id,
-            business_id=order.business_id,
-            customer_id=order.customer_id,
-            details=order.details,
-            status=order.status,
-            created_at=order.created_at,
-            customer_name=order.customer.name if order.customer else "Unknown Customer",
-            customer_phone=order.customer.phone_number if order.customer else "Unknown Phone"
-        )
+    except calendar.CalendarError as e:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         db.rollback()
         logger.error(f"Error updating order status: {e}")
         raise HTTPException(status_code=500, detail="Could not update order status.")
+
+    # The new status is saved by now, so a failed notification is reported with it instead of raised.
+    notification_error = None
+    if new_status != old_status and new_status in ["confirmed", "cancelled"] and order.customer:
+        short_id = str(order.id)[:8]
+        if order.booking:
+            text = f"Your booking for {calendar.say_booking(order.booking)} has been {new_status}."
+        elif new_status == "confirmed":
+            text = f"Your order (ID: {short_id}) has been confirmed! Thank you for ordering with us."
+        else:
+            text = f"Your order (ID: {short_id}) has been cancelled."
+        notification_error = await notify_order_customer(db, order, text)
+
+    return OrderOut(
+        id=order.id,
+        business_id=order.business_id,
+        customer_id=order.customer_id,
+        details=order.details,
+        status=order.status,
+        created_at=order.created_at,
+        customer_name=order.customer.name if order.customer else "Unknown Customer",
+        customer_phone=order.customer.phone_number if order.customer else "Unknown Phone",
+        booked_for=calendar.say_booking(order.booking) if order.booking else None,
+        notification_error=notification_error
+    )
 
 
 @router.get("/{business_id}/chats", response_model=PaginatedConversation)
@@ -456,12 +421,12 @@ def get_business_chats(
         
     total = db.query(Conversation).filter(
         Conversation.business_id == business_id,
-        Conversation.channel.in_(["whatsapp", "instagram"])
+        Conversation.channel == "whatsapp"
     ).count()
     
     conversations = (
         db.query(Conversation)
-        .filter(Conversation.business_id == business_id, Conversation.channel.in_(["whatsapp", "instagram"]))
+        .filter(Conversation.business_id == business_id, Conversation.channel == "whatsapp")
         .options(joinedload(Conversation.customer), selectinload(Conversation.messages))
         .order_by(Conversation.created_at.desc())
         .offset((page - 1) * limit)
@@ -492,7 +457,7 @@ def get_business_chats(
             channel=conv.channel,
             status=conv.status,
             created_at=conv.created_at,
-            customer_name=conv.customer.name if conv.customer else ("Instagram User" if conv.channel == "instagram" else "WhatsApp User"),
+            customer_name=conv.customer.name if conv.customer else "WhatsApp User",
             customer_phone=conv.customer.phone_number if conv.customer else "Unknown Phone",
             last_message_content=last_msg,
             messages=mapped_msgs,
@@ -584,50 +549,16 @@ async def send_manual_chat_reply(
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found.")
         
-    customer = conv.customer
-    if not customer or not customer.phone_number:
+    if conv.channel != "whatsapp":
+        raise HTTPException(status_code=400, detail="This chat isn't on WhatsApp, so a reply can't be delivered.")
+    contact = whatsapp_contact(conv.customer.phone_number if conv.customer else None)
+    if not contact:
         raise HTTPException(status_code=400, detail="Customer phone number not configured.")
-        
-    try:
-        new_msg = Message(
-            conversation_id=conversation_id,
-            sender="agent",
-            content=payload.content
-        )
-        db.add(new_msg)
-        
-        # Set manual takeover pause status & metadata
-        conv.is_ai_paused = True
-        conv.ai_pause_reason = "human_takeover"
-        from datetime import timezone
-        conv.ai_paused_at = datetime.now(timezone.utc)
-        
-        db.commit()
-        db.refresh(new_msg)
-        
-        # Publish real-time event to sync other dashboard tabs/sessions
-        from app.services.pubsub import chat_pubsub
-        chat_pubsub.publish(str(business_id), "refresh")
-        
-        # Dispatch channel outbox
-        if conv.channel == "instagram":
-            from app.services.instagram import send_instagram_message
-            await send_instagram_message(business=biz, recipient_id=customer.phone_number, text=payload.content)
-        else:
-            from app.services.whatsapp import send_whatsapp_message
-            await send_whatsapp_message(business=biz, to_phone=customer.phone_number, text=payload.content)
-        
-        return MessageOut(
-            id=new_msg.id,
-            conversation_id=new_msg.conversation_id,
-            sender=new_msg.sender,
-            content=new_msg.content,
-            created_at=new_msg.created_at
-        )
-    except Exception as e:
-        db.rollback()
-        logger.error(f"Error sending manual reply: {e}")
-        raise HTTPException(status_code=500, detail="Failed to dispatch and save manual message.")
+
+    # Send first: a reply that didn't go out must not look delivered in the dashboard.
+    sent = await send_whatsapp_message(business_id, contact, payload.content)
+    pause_ai(conv, "human_takeover")
+    return add_agent_message(db, conv, payload.content, sent["id"])
 
 
 @router.patch("/{business_id}/chats/{conversation_id}", response_model=ConversationOut)
@@ -718,65 +649,16 @@ async def initiate_new_chat(
     if not biz:
         raise HTTPException(status_code=404, detail="Business not found.")
         
-    # Standardize phone number
-    clean_phone = payload.phone_number.strip().replace(" ", "").replace("-", "").replace("+", "")
-    if not clean_phone:
-        raise HTTPException(status_code=400, detail="Valid phone number is required.")
-        
-    from app.models import Customer
-    # Find or create customer
-    customer = db.query(Customer).filter(
-        Customer.business_id == business_id,
-        Customer.phone_number == clean_phone
-    ).first()
-    
-    if not customer:
-        customer = Customer(
-            business_id=business_id,
-            name=payload.customer_name or "Customer",
-            phone_number=clean_phone
-        )
-        db.add(customer)
-        db.commit()
-        db.refresh(customer)
-        
-    # Find or create conversation
-    conv = db.query(Conversation).filter(
-        Conversation.business_id == business_id,
-        Conversation.customer_id == customer.id,
-        Conversation.channel == "whatsapp"
-    ).first()
-    
-    if not conv:
-        conv = Conversation(
-            business_id=business_id,
-            customer_id=customer.id,
-            channel="whatsapp",
-            status="active",
-            is_ai_paused=True,
-            ai_pause_reason="human_initiated"
-        )
-        db.add(conv)
-        db.commit()
-        db.refresh(conv)
-        
-    # Add message
-    new_msg = Message(
-        conversation_id=conv.id,
-        sender="agent",
-        content=payload.message
-    )
-    db.add(new_msg)
-    db.commit()
-    
-    # Send actual WhatsApp message
-    from app.services.whatsapp import send_whatsapp_message
-    wa_phone = f"whatsapp:+{clean_phone}" if not clean_phone.startswith("whatsapp:") else clean_phone
-    await send_whatsapp_message(business=biz, to_phone=wa_phone, text=payload.message)
-    
-    # Notify dashboard listeners via PubSub
-    from app.services.pubsub import chat_pubsub
-    chat_pubsub.publish(str(business_id), "refresh")
+    contact = whatsapp_contact(payload.phone_number)
+    if not contact:
+        raise HTTPException(status_code=400, detail="Enter the full phone number, including the country code.")
+
+    # Send first, so a number that isn't on WhatsApp doesn't leave an empty chat behind.
+    sent = await send_whatsapp_message(business_id, contact, payload.message, verify=True)
+    conv, is_new = open_whatsapp_conversation(db, business_id, sent["contact"], payload.customer_name or "Customer")
+    if is_new:
+        pause_ai(conv, "human_initiated")
+    add_agent_message(db, conv, payload.message, sent["id"])
     
     # Query conversation with loaded relationships
     conv_out = (

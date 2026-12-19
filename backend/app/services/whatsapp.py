@@ -1,114 +1,89 @@
+"""Client for the WhatsApp gateway (whatsapp-gateway/), the service that holds each business's linked session."""
 import logging
+import re
+from typing import Optional
+from urllib.parse import quote
+from uuid import UUID
+
 import httpx
+from fastapi import HTTPException
+
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-def split_message(text: str, max_length: int = 1500) -> list[str]:
-    """Splits a long message into chunks of at most max_length characters, keeping newlines/paragraphs intact where possible."""
-    if len(text) <= max_length:
-        return [text]
-    
-    chunks = []
-    lines = text.split("\n")
-    current_chunk = []
-    current_length = 0
-    
-    for line in lines:
-        line_len = len(line)
-        addition = line_len + (1 if current_length > 0 else 0)
-        
-        if current_length + addition <= max_length:
-            current_chunk.append(line)
-            current_length += addition
-        else:
-            if current_chunk:
-                chunks.append("\n".join(current_chunk))
-                current_chunk = []
-                current_length = 0
-            
-            # If a single line itself is longer than max_length, split it into chunks of max_length
-            if len(line) > max_length:
-                temp_line = line
-                while len(temp_line) > max_length:
-                    chunks.append(temp_line[:max_length])
-                    temp_line = temp_line[max_length:]
-                if temp_line:
-                    current_chunk.append(temp_line)
-                    current_length = len(temp_line)
-            else:
-                current_chunk.append(line)
-                current_length = len(line)
-                
-    if current_chunk:
-        chunks.append("\n".join(current_chunk))
-        
-    return chunks
+# The gateway gives up on a send after 40 seconds, so this always leaves time to hear its answer.
+TIMEOUT_SECONDS = 45
+# Files have to be uploaded to WhatsApp first, so the gateway allows two minutes for them.
+DOCUMENT_TIMEOUT_SECONDS = 135
 
-async def send_whatsapp_message(business = None, to_phone: str = "", text: str = "") -> bool:
-    """Dispatches a WhatsApp text message using Meta Cloud API, falling back to console mock."""
-    provider = "mock"
-    if business is not None:
-        provider = business.api_settings.get("whatsapp_provider", "mock")
 
-    phone_number = to_phone.replace("whatsapp:", "").strip()
+class WhatsAppError(HTTPException):
+    """A failed WhatsApp request. `detail` is written for the business and safe to show. `code` is the gateway's."""
 
-    if provider == "meta":
-        phone_id = business.api_settings.get("meta_phone_number_id") if business else None
-        access_token = business.api_settings.get("meta_access_token") if business else None
-        
-        # If mock mode or credentials missing, log and return
-        if access_token == "EAAQ_MOCK_LONG_LIVED_ACCESS_TOKEN_XYZ" or not phone_id or not access_token:
-            print(
-                f"\n"
-                f"=== [MOCK META OUTGOING MESSAGE] ===\n"
-                f"BUSINESS: {business.name if business else 'UNKNOWN'}\n"
-                f"TO: {phone_number}\n"
-                f"BODY: {text}\n"
-                f"=====================================\n"
-            )
-            return True
-            
-        url = f"https://graph.facebook.com/v20.0/{phone_id}/messages"
-        headers = {
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "messaging_product": "whatsapp",
-            "recipient_type": "individual",
-            "to": phone_number,
-            "type": "text",
-            "text": {
-                "preview_url": False,
-                "body": text
-            }
-        }
-        
-        async with httpx.AsyncClient() as client:
-            try:
-                response = await client.post(url, json=payload, headers=headers)
-                response_data = response.json()
-                if response.status_code in (200, 201):
-                    logger.info(f"Meta WhatsApp message sent successfully to {phone_number}")
-                    print(f"[META OUTBOX SUCCESS] Message sent to {phone_number} (Msg ID: {response_data.get('messages', [{}])[0].get('id')})")
-                    return True
-                else:
-                    logger.error(f"Failed to send Meta message. Status {response.status_code}: {response.text}")
-                    print(f"[META OUTBOX ERROR] Status {response.status_code}: {response.text}")
-                    return False
-            except Exception as e:
-                logger.error(f"Exception raised while posting to Meta Graph API: {e}")
-                print(f"[META OUTBOX ERROR] Exception: {e}")
-                return False
-    else:
-        # Default Mock mode
-        print(
-            f"\n"
-            f"=== [MOCK OUTGOING MESSAGE] ===\n"
-            f"BUSINESS: {business.name if business else 'UNKNOWN'}\n"
-            f"TO: {phone_number}\n"
-            f"BODY: {text}\n"
-            f"================================\n"
-        )
-        return True
+    def __init__(self, status_code: int, detail: str, code: str = "offline"):
+        super().__init__(status_code, detail)
+        self.code = code
+
+
+def whatsapp_contact(value: Optional[str]) -> Optional[str]:
+    """`value` in the form the gateway uses (digits, or '<id>@lid' for hidden numbers), or None if it is neither."""
+    cleaned = re.sub(r"^whatsapp:|[\s()+.-]", "", value or "")
+    return cleaned if re.fullmatch(r"\d{7,15}|\d{5,20}@lid", cleaned) else None
+
+
+async def get_session(business_id: UUID) -> dict:
+    return await _call("GET", business_id)
+
+
+async def start_linking(business_id: UUID) -> dict:
+    return await _call("POST", business_id, "/connect")
+
+
+async def unlink(business_id: UUID) -> dict:
+    return await _call("DELETE", business_id)
+
+
+async def send_whatsapp_message(business_id: UUID, to: str, text: str, verify: bool = False) -> dict:
+    """
+    Sends `text` and returns {"id", "contact"} once WhatsApp has accepted it. Raises WhatsAppError otherwise.
+    Set `verify` for numbers a person typed, to check that they are on WhatsApp first.
+    """
+    return await _call("POST", business_id, "/messages", json={"to": to, "text": text, "verify": verify})
+
+
+async def send_whatsapp_document(business_id: UUID, to: str, name: str, mime_type: str, content: bytes) -> dict:
+    """Like send_whatsapp_message, for a file. The details go in headers because addresses end up in logs."""
+    return await _call(
+        "POST", business_id, "/documents",
+        content=content, headers={"Content-Type": mime_type, "X-To": to, "X-File-Name": quote(name)},
+        timeout=DOCUMENT_TIMEOUT_SECONDS
+    )
+
+
+async def _call(
+    method: str, business_id: UUID, path: str = "", headers: Optional[dict] = None,
+    timeout: int = TIMEOUT_SECONDS, **request
+) -> dict:
+    if not settings.WHATSAPP_GATEWAY_TOKEN:
+        raise WhatsAppError(503, "WhatsApp linking isn't set up on this server yet.")
+
+    url = f"{settings.WHATSAPP_GATEWAY_URL.rstrip('/')}/sessions/{business_id}{path}"
+    headers = {**(headers or {}), "Authorization": f"Bearer {settings.WHATSAPP_GATEWAY_TOKEN}"}
+    try:
+        # trust_env=False keeps the token away from any proxy set in the environment.
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            response = await client.request(method, url, headers=headers, **request)
+        result = response.json()
+    except (httpx.HTTPError, ValueError) as e:
+        logger.error(f"WhatsApp gateway request failed: {e!r}")
+        raise WhatsAppError(503, "WhatsApp linking is offline right now. Try again in a minute.")
+
+    if response.is_success:
+        return result
+    if response.status_code == 401:
+        logger.error("The WhatsApp gateway refused our token. WHATSAPP_GATEWAY_TOKEN must match on both sides.")
+        raise WhatsAppError(503, "WhatsApp linking isn't set up correctly on this server.")
+    # Some hosts swap 502 and 504 responses for their own error page, which would hide the explanation.
+    status = response.status_code if response.status_code < 500 else 503
+    raise WhatsAppError(status, result["message"], result["code"])
