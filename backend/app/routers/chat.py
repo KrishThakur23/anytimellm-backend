@@ -1,5 +1,6 @@
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status
+from urllib.parse import quote
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 from uuid import UUID
 from typing import List
@@ -7,8 +8,9 @@ from langchain_core.messages import HumanMessage, AIMessage
 
 from app.database import get_db
 from app.models import Business, Customer, Conversation, Message
-from app.schemas import ChatMessageIn, ChatMessageOut
+from app.schemas import ChatAttachment, ChatMessageIn, ChatMessageOut
 from app.services.agent import agent_graph
+from app.services.documents import MARKER, MIME_TYPES, sent_documents, shared_document
 from app.services.permissions import check_can_use_bot, check_conversation_limit
 from app.services.analytics import log_conversion_event
 from datetime import datetime
@@ -84,6 +86,8 @@ def chat_with_agent(
 
         langchain_history = []
         for record in history_records:
+            if record.content.startswith(MARKER):
+                continue
             if record.sender == "customer":
                 langchain_history.append(HumanMessage(content=record.content))
             else:
@@ -129,6 +133,7 @@ def chat_with_agent(
         # Extract reply content
         agent_reply_msg = result_state["messages"][-1]
         agent_reply_text = agent_reply_msg.content
+        documents = sent_documents(result_state["messages"])
 
         # 7. Write history logs in database
         cust_msg = Message(
@@ -136,12 +141,14 @@ def chat_with_agent(
             sender="customer",
             content=payload.content
         )
+        db.add(cust_msg)
+        for document in documents:
+            db.add(Message(conversation_id=conversation.id, sender="agent", content=f"{MARKER}{document['name']}"))
         agent_msg = Message(
             conversation_id=conversation.id,
             sender="agent",
             content=agent_reply_text
         )
-        db.add(cust_msg)
         db.add(agent_msg)
         db.commit()
         db.refresh(agent_msg)
@@ -149,7 +156,10 @@ def chat_with_agent(
         return ChatMessageOut(
             sender="agent",
             content=agent_reply_text,
-            created_at=agent_msg.created_at
+            created_at=agent_msg.created_at,
+            attachments=[
+                ChatAttachment(name=d["name"], url=f"/api/chat/{business_id}/documents/{d['id']}") for d in documents
+            ]
         )
 
     except Exception as e:
@@ -159,3 +169,19 @@ def chat_with_agent(
             status_code=500,
             detail=f"Error executing chatbot session: {str(e)}"
         )
+
+
+@router.get("/{business_id}/documents/{document_id}")
+def download_shared_document(business_id: UUID, document_id: UUID, db: Session = Depends(get_db)):
+    """Downloads a file the business lets customers have. Anyone with the link can, as in the chat itself."""
+    document = shared_document(db, business_id, document_id)
+    if not document or not document.file:
+        raise HTTPException(status_code=404, detail="This file isn't available.")
+    return Response(
+        document.file.content,
+        media_type=MIME_TYPES[document.file_type],
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(document.file_name, safe='')}",
+            "Cache-Control": "private, no-store"
+        }
+    )

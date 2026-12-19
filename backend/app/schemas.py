@@ -50,6 +50,8 @@ class DocumentOut(BaseModel):
     file_type: str
     status: str
     summary: Optional[str]
+    file_size: Optional[int] = None # None when there is no file that could be sent
+    is_shared: bool = False
     created_at: datetime
 
     class Config:
@@ -60,10 +62,15 @@ class ChatMessageIn(BaseModel):
     content: str
     customer_phone: str # Identifying phone or username for session isolation
 
+class ChatAttachment(BaseModel):
+    name: str
+    url: str # path on this server
+
 class ChatMessageOut(BaseModel):
     sender: str # 'customer' or 'agent'
     content: str
     created_at: datetime
+    attachments: List[ChatAttachment] = []
 
     class Config:
         from_attributes = True
@@ -79,6 +86,8 @@ class OrderOut(BaseModel):
     created_at: datetime
     customer_name: Optional[str] = None
     customer_phone: Optional[str] = None
+    booked_for: Optional[str] = None # the time, for an order that is a booking in the calendar
+    notification_error: Optional[str] = None # set when a status change was saved but the customer couldn't be told
 
     class Config:
         from_attributes = True
@@ -134,7 +143,7 @@ class UserRegister(BaseModel):
             raise ValueError("Password must contain at least one lowercase letter.")
         if not re.search(r"\d", v):
             raise ValueError("Password must contain at least one numeric digit.")
-        if not re.search(r"[@$!%*?&_#^()-+=]", v):
+        if not re.search(r"[@$!%*?&_#^()+=-]", v):
             raise ValueError("Password must contain at least one special character (e.g. @$!%*?&_#^()-+=).")
         return v
 

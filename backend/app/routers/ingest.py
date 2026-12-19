@@ -1,42 +1,21 @@
 import logging
 import httpx
-import socket
-import ipaddress
-from urllib.parse import urlparse
+from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status, Query
 from sqlalchemy.orm import Session
 from uuid import UUID
 from typing import List, Optional
 
 from app.database import get_db
-from app.models import Document, Business
+from app.models import Document, DocumentFile, Business
 from app.schemas import DocumentOut, PaginatedDocument
 from app.services.parser import parser_registry
 from app.services.vector_db import index_document_text, delete_document_vectors
-from app.services.security import get_current_user
+from app.services.security import get_current_user, is_ssrf_safe_url
+from app.services.documents import MIME_TYPES
 from app.services.analytics import log_conversion_event
 from app.services.permissions import check_document_limit
 from app.config import settings
-
-def is_ssrf_safe_url(url: str) -> bool:
-    try:
-        parsed = urlparse(url)
-        if not parsed.scheme or parsed.scheme not in ("http", "https"):
-            return False
-        hostname = parsed.hostname
-        if not hostname:
-            return False
-        
-        # Resolve all IP addresses for host
-        addr_info = socket.getaddrinfo(hostname, None)
-        for family, _, _, _, sockaddr in addr_info:
-            ip_str = sockaddr[0]
-            ip = ipaddress.ip_address(ip_str)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-                return False
-        return True
-    except Exception:
-        return False
 
 logger = logging.getLogger(__name__)
 
@@ -173,13 +152,15 @@ async def upload_document_file(
         
         # 2. Extract content using registered parsers
         parser = parser_registry.get_parser(ext)
-        extracted_text = parser.parse(file_bytes, filename)
+        # Postgres can't store NUL characters, which some PDFs contain.
+        extracted_text = parser.parse(file_bytes, filename).replace("\0", "").strip()
         
-        if not extracted_text or extracted_text.startswith("[Error"):
+        can_share = ext in MIME_TYPES
+        if extracted_text.startswith("[Error") or (not extracted_text and not can_share):
             raise ValueError(extracted_text or "No text could be extracted.")
             
         # Check document relevance via LLM if profile context is supplied
-        if business_name and business_type:
+        if extracted_text and business_name and business_type:
             is_valid, reason = await validate_document_content(extracted_text, business_name, business_type)
             if not is_valid:
                 db_doc.status = "failed"
@@ -191,21 +172,27 @@ async def upload_document_file(
 
         # Create summary (e.g. first 200 characters)
         summary = extracted_text[:200] + ("..." if len(extracted_text) > 200 else "")
+        if not extracted_text:
+            summary = "No text could be read from this file, so the assistant can't answer questions from it. It can still send it to customers."
         
         # 3. Save text inside Relational Database
         db_doc.raw_content = extracted_text
         db_doc.summary = summary
         db_doc.status = "completed"
+        if can_share:
+            db_doc.file = DocumentFile(content=file_bytes)
+            db_doc.file_size = len(file_bytes)
         db.commit()
         db.refresh(db_doc)
         
         # 4. Generate Embeddings & index in Pinecone
-        index_document_text(
-            text=extracted_text,
-            business_id=str(business_id),
-            document_id=str(db_doc.id),
-            file_name=filename
-        )
+        if extracted_text:
+            index_document_text(
+                text=extracted_text,
+                business_id=str(business_id),
+                document_id=str(db_doc.id),
+                file_name=filename
+            )
         
         # Log conversion event
         log_conversion_event(db, business_id, "Knowledge Uploaded")
@@ -331,6 +318,29 @@ def list_business_documents(
         "page": page,
         "limit": limit
     }
+
+class DocumentUpdate(BaseModel):
+    is_shared: bool
+
+@router.patch("/{business_id}/documents/{document_id}", response_model=DocumentOut)
+def update_business_document(
+    business_id: UUID,
+    document_id: UUID,
+    payload: DocumentUpdate,
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Sets whether the assistant may send the file to customers."""
+    if current_user.business_id != business_id:
+        raise HTTPException(status_code=403, detail="Not authorized to access this business.")
+    doc = db.query(Document).filter(Document.business_id == business_id, Document.id == document_id).first()
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    if payload.is_shared and doc.file_size is None:
+        raise HTTPException(status_code=400, detail="There is no file to send. Upload it again, then share it.")
+    doc.is_shared = payload.is_shared
+    db.commit()
+    return doc
 
 @router.delete("/{business_id}/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_business_document(

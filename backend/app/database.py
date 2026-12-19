@@ -5,6 +5,9 @@ from app.config import settings
 db_url = settings.DATABASE_URL
 if db_url and db_url.startswith("postgres://"):
     db_url = db_url.replace("postgres://", "postgresql://", 1)
+# Name the driver in requirements.txt, because SQLAlchemy 2.1 looks for a different one by default.
+if db_url and db_url.startswith("postgresql://"):
+    db_url = db_url.replace("postgresql://", "postgresql+psycopg2://", 1)
 
 if db_url and db_url.startswith("sqlite"):
     engine = create_engine(db_url, connect_args={"check_same_thread": False})

@@ -276,6 +276,36 @@ class HTMLParser(BaseParser):
             raise e
 
 
+class WordParser(BaseParser):
+    """Reads .docx files, which are zipped XML."""
+    MAX_XML_BYTES = 50 * 1024 * 1024
+    
+    def parse(self, file_content: bytes, filename: str = "") -> str:
+        import zipfile
+        from xml.etree import ElementTree
+        word = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+        try:
+            with zipfile.ZipFile(io.BytesIO(file_content)) as archive:
+                with archive.open("word/document.xml") as part:
+                    xml = part.read(self.MAX_XML_BYTES + 1)
+                if len(xml) > self.MAX_XML_BYTES:
+                    raise ValueError("This Word document is too big to read.")
+                root = ElementTree.fromstring(xml)
+        except (zipfile.BadZipFile, KeyError, ElementTree.ParseError):
+            raise ValueError("This isn't a valid Word document.")
+        
+        lines = []
+        for paragraph in root.iter(f"{word}p"):
+            parts = []
+            for node in paragraph.iter():
+                if node.tag == f"{word}t":
+                    parts.append(node.text or "")
+                elif node.tag in (f"{word}tab", f"{word}br"):
+                    parts.append(" ")
+            lines.append("".join(parts).strip())
+        return "\n".join(line for line in lines if line)
+
+
 class ParserRegistry:
     def __init__(self):
         self._parsers: Dict[str, Type[BaseParser]] = {}
@@ -285,6 +315,7 @@ class ParserRegistry:
         self.register_parser("jpg", GoogleVisionOCRParser)
         self.register_parser("jpeg", GoogleVisionOCRParser)
         self.register_parser("html", HTMLParser)
+        self.register_parser("docx", WordParser)
         self.register_parser("txt", FallbackTextParser) # text is parsed directly
 
     def register_parser(self, extension: str, parser_class: Type[BaseParser]):
@@ -301,6 +332,10 @@ class ParserRegistry:
 
 class FallbackTextParser(BaseParser):
     def parse(self, file_content: bytes, filename: str = "") -> str:
+        if b"\0" in file_content and not file_content.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return "" # not text at all, such as a spreadsheet or an old Word file
+        if file_content.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return file_content.decode("utf-16", errors="ignore")
         try:
             return file_content.decode("utf-8")
         except UnicodeDecodeError:

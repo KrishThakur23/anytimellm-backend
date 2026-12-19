@@ -2,24 +2,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from pydantic import Field
 
 class Settings(BaseSettings):
+    APP_ENV: str = "development"
+    ALLOWED_ORIGINS: str = "http://localhost:3000"
     DATABASE_URL: str = Field(default="postgresql://postgres:postgrespassword@localhost:5432/anytimellm")
     PINECONE_API_KEY: str = Field(default="")
     PINECONE_INDEX_NAME: str = Field(default="anytimellm")
     GEMINI_API_KEY: str = Field(default="")
     OPENAI_API_KEY: str = Field(default="")
     
-    # Meta WhatsApp Config
-    META_WA_PHONE_NUMBER_ID: str = Field(default="")
-    META_WA_ACCESS_TOKEN: str = Field(default="")
-    META_WA_VERIFY_TOKEN: str = Field(default="anytimellm_verify_token")
-    
-    # Meta App Credentials for Embedded Signup Oauth
-    META_APP_ID: str = Field(default="")
-    META_APP_SECRET: str = Field(default="")
-    META_CONFIG_ID: str = Field(default="")
-    META_WEBHOOK_VERIFY_TOKEN: str = Field(default="anytimellm_global_webhook_verify_token")
-    
-
+    # WhatsApp gateway (whatsapp-gateway/). The token is a shared secret; linking stays off while it is empty.
+    WHATSAPP_GATEWAY_URL: str = Field(default="http://127.0.0.1:3100")
+    WHATSAPP_GATEWAY_TOKEN: str = Field(default="")
     
     # Google Cloud Vision Config
     GOOGLE_VISION_API_KEY: str = Field(default="")

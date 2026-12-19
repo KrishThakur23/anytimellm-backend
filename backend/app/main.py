@@ -1,6 +1,5 @@
 from contextlib import asynccontextmanager
 import logging
-import os
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -11,7 +10,7 @@ from slowapi.middleware import SlowAPIMiddleware
 
 from app.config import settings
 from app.database import engine, Base
-from app.routers import auth, ingest, chat, webhook, users, integrations, onboarding, integrations_instagram, webhook_instagram, billing
+from app.routers import auth, ingest, chat, webhook, users, integrations, onboarding, billing, calendar, leads
 
 # Setup logger
 logging.basicConfig(
@@ -27,12 +26,14 @@ limiter = Limiter(key_func=get_remote_address, default_limits=["200/minute"])
 async def lifespan(app: FastAPI):
     # Validate JWT secret key on startup in production configurations
     is_production = (
-        os.getenv("APP_ENV") == "production" or
+        settings.APP_ENV == "production" or
         ("postgresql" in settings.DATABASE_URL and "localhost" not in settings.DATABASE_URL and "127.0.0.1" not in settings.DATABASE_URL)
     )
-    if settings.JWT_SECRET_KEY == "anytimellm_secret_key_change_me_in_production" and is_production:
-        logger.critical("CRITICAL: Default JWT_SECRET_KEY cannot be used in production.")
-        raise RuntimeError("CRITICAL: Default JWT_SECRET_KEY cannot be used in production.")
+    if is_production:
+        if not settings.JWT_SECRET_KEY.strip() or settings.JWT_SECRET_KEY == "anytimellm_secret_key_change_me_in_production":
+            raise RuntimeError("Set a private JWT_SECRET_KEY before starting production.")
+        if settings.WHATSAPP_GATEWAY_TOKEN and len(settings.WHATSAPP_GATEWAY_TOKEN.strip()) < 32:
+            raise RuntimeError("WHATSAPP_GATEWAY_TOKEN must be at least 32 characters.")
 
     # Initialize DB tables on startup (in production, use Alembic migrations, but for developer-first build we create all tables automatically)
     try:
@@ -58,19 +59,16 @@ async def lifespan(app: FastAPI):
 
             # Helper to safely add column depending on the database dialect
             def safe_add_column(table, column, definition):
-                try:
-                    if engine.dialect.name == "sqlite":
-                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {definition};"))
-                    else:
-                        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition};"))
-                    conn.commit()
-                except Exception as e:
-                    # If column already exists, we can ignore the error
-                    err_msg = str(e).lower()
-                    if "duplicate column name" in err_msg or "already exists" in err_msg:
-                        pass
-                    else:
-                        logger.warning(f"Could not add column {column} to {table}: {e}")
+                if engine.dialect.name == "sqlite":
+                    from sqlalchemy import inspect
+                    if any(c["name"] == column for c in inspect(conn).get_columns(table)):
+                        return
+                    # SQLite cannot add a UNIQUE column directly.
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {definition.removesuffix(' UNIQUE')};"))
+                    if definition.endswith(" UNIQUE"):
+                        conn.execute(text(f"CREATE UNIQUE INDEX ix_{table}_{column} ON {table} ({column});"))
+                else:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {definition};"))
 
             safe_add_column("conversations", "is_ai_paused", "BOOLEAN DEFAULT FALSE")
             safe_add_column("conversations", "ai_pause_reason", "VARCHAR(100)")
@@ -79,6 +77,9 @@ async def lifespan(app: FastAPI):
             safe_add_column("businesses", "business_type", "VARCHAR(50)")
             safe_add_column("businesses", "onboarding_status", "VARCHAR(50) DEFAULT 'pending'")
             safe_add_column("users", "role", "VARCHAR(50) DEFAULT 'owner'")
+            safe_add_column("businesses", "timezone", "VARCHAR(64)")
+            safe_add_column("documents", "file_size", "INTEGER")
+            safe_add_column("documents", "is_shared", "BOOLEAN NOT NULL DEFAULT FALSE")
             
             # Create missing indexes for critical foreign keys and filter fields
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_business_id ON documents (business_id);"))
@@ -105,30 +106,33 @@ async def lifespan(app: FastAPI):
             conn.commit()
             
         logger.info("Database migration check and indexing completed successfully.")
-    except Exception as migration_error:
-        logger.warning(f"Database migration check skipped or failed: {migration_error}")
-    except Exception as e:
-        logger.error(f"Failed database table creation: {e}. Please ensure PostgreSQL is running.")
         
-    # Start background jobs
+    except Exception:
+        logger.exception("Database initialization failed")
+        raise
+
+    from apscheduler.schedulers.asyncio import AsyncIOScheduler
+    from app.services.billing_jobs import sweep_expired_subscriptions, generate_daily_usage_snapshots, retry_failed_webhooks
+
+    from app.services.class_schedule import sync_all
+    from app.services.leads import send_alerts
+
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(sweep_expired_subscriptions, 'interval', hours=1)
+    scheduler.add_job(retry_failed_webhooks, 'interval', minutes=15)
+    scheduler.add_job(generate_daily_usage_snapshots, 'cron', hour=0, minute=5)
+    scheduler.add_job(sync_all, 'interval', minutes=15)
+    scheduler.add_job(send_alerts, 'interval', minutes=1)
+    scheduler.start()
+    logger.info("Background jobs started successfully.")
     try:
-        from apscheduler.schedulers.asyncio import AsyncIOScheduler
-        from app.services.billing_jobs import sweep_expired_subscriptions, generate_daily_usage_snapshots, retry_failed_webhooks
-        
-        scheduler = AsyncIOScheduler()
-        scheduler.add_job(sweep_expired_subscriptions, 'interval', hours=1)
-        scheduler.add_job(retry_failed_webhooks, 'interval', minutes=15)
-        scheduler.add_job(generate_daily_usage_snapshots, 'cron', hour=0, minute=5)
-        scheduler.start()
-        logger.info("Background jobs started successfully.")
-    except Exception as e:
-        logger.error(f"Failed to start background scheduler: {e}")
-        
-    yield
+        yield
+    finally:
+        scheduler.shutdown(wait=False)
 
 app = FastAPI(
     title="AnytimeLLM AI API Backend",
-    description="Multi-tenant backend parsing uploads, running LangGraph agents, and servicing Web Widget/Meta WhatsApp chats.",
+    description="Multi-tenant backend parsing uploads, running LangGraph agents, and servicing web widget and WhatsApp chats.",
     version="1.0.0",
     lifespan=lifespan
 )
@@ -138,7 +142,7 @@ app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(SlowAPIMiddleware)
 
 # CORS configuration
-allowed_origins_raw = os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000").split(",")
+allowed_origins_raw = settings.ALLOWED_ORIGINS.split(",")
 allowed_origins = [origin.strip() for origin in allowed_origins_raw if origin.strip()]
 app.add_middleware(
     CORSMiddleware,
@@ -155,7 +159,6 @@ async def security_and_logging_middleware(request: Request, call_next):
     import time
     start_time = time.time()
     path = request.url.path
-    query = request.url.query
     method = request.method
     
     # Enforce global payload size limit via header
@@ -177,7 +180,7 @@ async def security_and_logging_middleware(request: Request, call_next):
         return message
     request._receive = receive_with_limit
 
-    print(f"\n>>> [REQUEST START] {method} {path}" + (f"?{query}" if query else ""))
+    print(f"\n>>> [REQUEST START] {method} {path}")
     try:
         response = await call_next(request)
         process_time = (time.time() - start_time) * 1000
@@ -204,9 +207,12 @@ app.include_router(chat.router)
 app.include_router(webhook.router)
 app.include_router(integrations.router)
 app.include_router(onboarding.router)
-app.include_router(integrations_instagram.router)
-app.include_router(webhook_instagram.router)
 app.include_router(billing.router)
+app.include_router(calendar.router)
+app.include_router(leads.router)
+
+# Every business's messages come from the one gateway address, so a per-address limit would drop them.
+limiter.exempt(webhook.receive_whatsapp_event)
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():

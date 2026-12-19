@@ -1,0 +1,26 @@
+{
+  "name": "anytimellm-whatsapp-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Links each business's WhatsApp by QR code, as WhatsApp Web does, and passes messages to and from the AnytimeLLM backend.",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.js",
+    "test": "node --test \"test/*.test.js\""
+  },
+  "engines": {
+    "node": ">=22.9.0"
+  },
+  "dependencies": {
+    "baileys": "7.2.3",
+    "better-sqlite3": "12.11.1",
+    "pino": "^9.6.0",
+    "qrcode": "1.5.4"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true,
+    "baileys@7.2.3": true,
+    "protobufjs": false
+  }
+}

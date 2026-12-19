@@ -5,6 +5,8 @@ from sqlalchemy import text
 from app.database import SessionLocal
 from app.services.vector_db import search_vector_store
 from app.models import Catalog, Order, Customer, Business
+from app.services.agent.business_tools import can_book_times
+from app.services.calendar import say_booking
 
 logger = logging.getLogger(__name__)
 
@@ -81,9 +83,10 @@ def query_catalog_sql_tool(search_query: str, business_id: str) -> str:
             elif b_type == "grocery":
                 item_data["unit"] = attrs.get("unit", "piece")
                 item_data["stock_quantity"] = attrs.get("stock_quantity", 0)
-            elif b_type == "salon":
-                item_data["duration_minutes"] = attrs.get("duration", 30)
-                item_data["available_staff"] = attrs.get("staff_member", "Any Staff")
+            elif b_type.lower() == "salon":
+                # Who is free depends on the day, which only the calendar knows.
+                if attrs.get("duration"):
+                    item_data["duration_minutes"] = attrs["duration"]
             else:  # dining / default
                 item_data["available"] = attrs.get("available", True)
                 
@@ -121,11 +124,14 @@ def place_order_tool(customer_id: str, business_id: str, order_items_json: str) 
         b_type = biz.business_type if (biz and biz.business_type) else "dining"
 
         # Type-specific validation checks
+        has_time = any(isinstance(item, dict) and item.get("time_slot") for item in items)
+        if has_time and can_book_times(db, biz_uuid):
+            return "Error: Nothing was booked. Times have to be booked with book_appointment_tool, after check_availability_tool."
         if b_type == "clothing":
             for item in items:
                 if not item.get("size") or not item.get("color"):
                     return "Error: Please specify both 'size' and 'color' for the clothing item you wish to order."
-        elif b_type == "salon":
+        elif b_type.lower() == "salon" and not can_book_times(db, biz_uuid):
             for item in items:
                 if not item.get("time_slot") or not item.get("date"):
                     return "Error: Please specify both 'date' and 'time_slot' for your salon appointment booking."
@@ -144,8 +150,8 @@ def place_order_tool(customer_id: str, business_id: str, order_items_json: str) 
         logger.info(f"Order created successfully: {new_order.id}")
         
         msg = "Order placed successfully. A representative will contact you to confirm."
-        if b_type == "salon":
-            msg = "Appointment booked successfully. A representative will contact you to confirm."
+        if has_time:
+            msg = "Request sent, not booked yet. The business still has to confirm the time."
 
         return json.dumps({
             "status": "success",
@@ -184,6 +190,7 @@ def get_customer_orders_tool(customer_id: str, business_id: str) -> str:
                 "order_id": str(o.id),
                 "status": o.status,
                 "details": o.details,
+                **({"booked_for": say_booking(o.booking)} if o.booking else {}),
                 "created_at": o.created_at.isoformat()
             })
         return json.dumps(orders_list, indent=2)
