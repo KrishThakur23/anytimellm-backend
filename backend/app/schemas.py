@@ -59,14 +59,15 @@ class DocumentOut(BaseModel):
 
 # Web Chat Client
 class ChatMessageIn(BaseModel):
-    content: str
-    customer_phone: str # Identifying phone or username for session isolation
+    content: str = Field(min_length=1, max_length=4096)
+    session_token: Optional[str] = Field(default=None, max_length=2048)
 
 class ChatAttachment(BaseModel):
     name: str
     url: str # path on this server
 
 class ChatMessageOut(BaseModel):
+    session_token: str
     sender: str # 'customer' or 'agent'
     content: str
     created_at: datetime
@@ -115,6 +116,7 @@ class ConversationOut(BaseModel):
     customer_phone: Optional[str] = None
     last_message_content: Optional[str] = None
     messages: List[MessageOut] = []
+    has_older: bool = False
     is_ai_paused: bool = False
     ai_pause_reason: Optional[str] = None
     ai_paused_at: Optional[datetime] = None
@@ -123,7 +125,7 @@ class ConversationOut(BaseModel):
         from_attributes = True
 
 class MessageCreate(BaseModel):
-    content: str
+    content: str = Field(min_length=1, max_length=4096)
 
 
 # Authentication Schemas
@@ -135,6 +137,8 @@ class UserRegister(BaseModel):
     @field_validator("password")
     @classmethod
     def validate_password_strength(cls, v: str) -> str:
+        if len(v.encode("utf-8")) > 72:
+            raise ValueError("Password exceeds 72 UTF-8 bytes.")
         if len(v) < 8:
             raise ValueError("Password must be at least 8 characters long.")
         if not re.search(r"[A-Z]", v):

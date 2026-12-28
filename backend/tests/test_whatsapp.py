@@ -82,6 +82,13 @@ class IncomingMessages(WhatsAppTest):
         self.event("Thanks!")
         self.assertEqual(self.asked, [])
 
+        self.event("Delayed older reply", direction="outgoing", ago=HOUR + 60)
+        self.event("Still talking?")
+        self.assertEqual(self.asked, [])
+        self.assertTrue(self.chat().is_ai_paused)
+
+    def test_expired_phone_pause_resumes_on_customer_message(self):
+        self.event("Hi", ago=3 * HOUR)
         self.event("See you", direction="outgoing", ago=HOUR + 60)
         self.event("What's the address?")
         self.assertEqual(len(self.asked), 1)

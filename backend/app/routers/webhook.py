@@ -117,8 +117,13 @@ def record_phone_reply(db: Session, event: WhatsAppEvent):
     conversation = find_whatsapp_conversation(db, event.business_id, event.contact)
     if not conversation:
         return # A chat this workspace has never seen may well be private, so don't store it.
-    if not conversation.is_ai_paused or conversation.ai_pause_reason == "phone_reply":
-        pause_ai(conversation, "phone_reply", datetime.utcfromtimestamp(event.sent_at))
+    # Replayed phone messages belong in history but must never shorten an active takeover.
+    sent_at = datetime.utcfromtimestamp(event.sent_at)
+    if not conversation.is_ai_paused or (
+        conversation.ai_pause_reason == "phone_reply"
+        and (conversation.ai_paused_at is None or sent_at > to_utc(conversation.ai_paused_at))
+    ):
+        pause_ai(conversation, "phone_reply", sent_at)
     save_event(db, conversation, event, sender="agent")
 
 

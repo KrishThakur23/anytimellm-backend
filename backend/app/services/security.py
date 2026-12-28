@@ -5,7 +5,7 @@ import bcrypt
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urlparse
-from fastapi import Depends, HTTPException, status
+from fastapi import Request, Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from uuid import UUID
@@ -13,16 +13,11 @@ import uuid
 
 from app.config import settings
 from app.database import get_db
-from app.models import User
+from app.models import User, RevokedToken
 
-# In-memory blocklist for revoked tokens (ideally use Redis or DB in production)
-token_blocklist = set()
+def is_token_revoked(db: Session, jti: str) -> bool:
+    return db.get(RevokedToken, jti) is not None
 
-def is_token_revoked(jti: str) -> bool:
-    return jti in token_blocklist
-
-def revoke_token(jti: str):
-    token_blocklist.add(jti)
 
 # Using HTTPBearer to support standard Authorization: Bearer <token> headers
 security_scheme = HTTPBearer()
@@ -62,6 +57,7 @@ def create_refresh_token(data: dict) -> str:
     return encoded_jwt
 
 def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
     db: Session = Depends(get_db)
 ) -> User:
@@ -73,7 +69,7 @@ def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
-        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM], options={"require": ["exp", "jti", "type"]})
         user_id_str: str = payload.get("user_id")
         business_id_str: str = payload.get("business_id")
         token_type: str = payload.get("type", "access")
@@ -82,16 +78,18 @@ def get_current_user(
         if user_id_str is None or business_id_str is None or token_type != "access":
             raise credentials_exception
             
-        if jti and is_token_revoked(jti):
-            raise credentials_exception
         
         user_id = UUID(user_id_str)
     except (jwt.PyJWTError, ValueError):
         raise credentials_exception
         
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
+    user = db.query(User).filter(
+        User.id == user_id,
+        ~db.query(RevokedToken).filter(RevokedToken.jti == jti).exists(),
+    ).first()
+    if user is None or str(user.business_id) != business_id_str:
         raise credentials_exception
+    request.state.access_claims = payload
     return user
 
 def is_ssrf_safe_url(url: str) -> bool:

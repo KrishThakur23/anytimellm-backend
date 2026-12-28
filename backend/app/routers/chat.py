@@ -1,26 +1,31 @@
 import logging
+import jwt
+from app.config import settings
 from urllib.parse import quote
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 from uuid import UUID
 from typing import List
 from langchain_core.messages import HumanMessage, AIMessage
 
 from app.database import get_db
+from app.rate_limits import limiter
 from app.models import Business, Customer, Conversation, Message
 from app.schemas import ChatAttachment, ChatMessageIn, ChatMessageOut
 from app.services.agent import agent_graph
 from app.services.documents import MARKER, MIME_TYPES, sent_documents, shared_document
 from app.services.permissions import check_can_use_bot, check_conversation_limit
 from app.services.analytics import log_conversion_event
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/chat", tags=["Web Chat Interface"])
 
 @router.post("/{business_id}", response_model=ChatMessageOut)
+@limiter.limit("30/minute")
 def chat_with_agent(
+    request: Request,
     business_id: UUID,
     payload: ChatMessageIn,
     db: Session = Depends(get_db)
@@ -31,22 +36,33 @@ def chat_with_agent(
     if not biz:
         raise HTTPException(status_code=404, detail="Business not found.")
 
-    try:
-        # 2. Get or create Customer
-        customer = (
-            db.query(Customer)
-            .filter(Customer.business_id == business_id, Customer.phone_number == payload.customer_phone)
-            .first()
-        )
+    # A self-reported phone number is not proof of ownership. Only a signed web
+    # session issued for this workspace can resume a web customer.
+    customer = None
+    if payload.session_token:
+        try:
+            claims = jwt.decode(payload.session_token, settings.JWT_SECRET_KEY,
+                                algorithms=[settings.JWT_ALGORITHM], audience="web-chat",
+                                options={"require": ["exp", "sub", "business_id"]})
+            if claims["business_id"] != str(business_id):
+                raise ValueError
+            customer_id = UUID(claims["sub"])
+        except (jwt.PyJWTError, TypeError, ValueError):
+            raise HTTPException(status_code=401, detail="Chat session expired. Start a new chat.")
+        customer = db.query(Customer).filter_by(business_id=business_id, id=customer_id).first()
         if not customer:
-            customer = Customer(
-                business_id=business_id,
-                phone_number=payload.customer_phone,
-                name="Web User"
-            )
+            raise HTTPException(status_code=401, detail="Start a new chat.")
+
+    try:
+        if customer is None:
+            customer = Customer(business_id=business_id, phone_number="Web chat", name="Web User")
             db.add(customer)
-            db.commit()
-            db.refresh(customer)
+            db.flush()
+        session_token = jwt.encode(
+            {"aud": "web-chat", "business_id": str(business_id), "sub": str(customer.id),
+             "exp": datetime.now(timezone.utc) + timedelta(hours=24)},
+            settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM,
+        )
 
         # 3. Get or create active Conversation
         conversation = (
@@ -122,12 +138,14 @@ def chat_with_agent(
             db.commit()
             db.refresh(agent_msg)
             return ChatMessageOut(
+                session_token=session_token,
                 sender="agent",
                 content=agent_msg.content,
                 created_at=agent_msg.created_at
             )
 
         # 6. Execute LangGraph
+        db.commit()  # Release the database connection during model inference.
         result_state = agent_graph.invoke(initial_state)
         
         # Extract reply content
@@ -154,6 +172,7 @@ def chat_with_agent(
         db.refresh(agent_msg)
 
         return ChatMessageOut(
+            session_token=session_token,
             sender="agent",
             content=agent_reply_text,
             created_at=agent_msg.created_at,
@@ -167,7 +186,7 @@ def chat_with_agent(
         logger.error(f"Error executing chat loop: {e}")
         raise HTTPException(
             status_code=500,
-            detail=f"Error executing chatbot session: {str(e)}"
+            detail="Could not complete this chat. Please try again."
         )
 
 
