@@ -45,12 +45,13 @@ const remember = (map, key, value) => {
  *         reconnecting  a saved login is connecting again
  *         stopped       WhatsApp ended it and retrying won't help until someone steps in
  *
- * reason  unlinked: expired, failed, unreachable, logged_out, moved, remove_on_phone
+ * reason  unlinked: expired, failed, unreachable, logged_out, already_linked, remove_on_phone
  *         stopped:  replaced, refused
  */
 export class Session {
   state = 'unlinked'
   reason = null
+  #phone = null
   #link = null
   #qr = null
   #opening = null
@@ -59,18 +60,35 @@ export class Session {
   #sentIds = new Map()
   #ownerWrote = new Map()
 
-  constructor({ id, dbPath, openSocket, backend, onLinked, logger }) {
+  constructor({ id, dbPath, openSocket, backend, claim, release, logger }) {
     this.id = id
     this.dbPath = dbPath
     this.openSocket = openSocket
     this.backend = backend
-    this.onLinked = onLinked
+    this.claim = claim
+    this.release = release
     this.logger = logger
   }
 
   get phone() {
-    const me = this.#link?.sock.user?.id
-    return me ? jidDecode(me).user : null
+    return this.#phone
+  }
+
+  // Compare the number, ignoring the linked device suffix. Reserve synchronously
+  // before exposing a linked status or forwarding messages from this socket.
+  #reserve() {
+    const jid = this.#link?.sock.user?.id
+    const phone = jid && jidDecode(jid)?.user
+    if (!phone || (this.#phone && this.#phone !== phone)) {
+      this.#end('failed', { logout: true })
+      return false
+    }
+    if (!this.claim(phone)) {
+      this.#end('already_linked', { logout: true })
+      return false
+    }
+    this.#phone = phone
+    return true
   }
 
   async status() {
@@ -107,10 +125,13 @@ export class Session {
         throw error
       }
       const { sock } = this.#link
-      sock.ev.on('connection.update', (update) => this.#onConnection(update))
+      if (sock.user?.id && !this.#reserve()) return this.#ending
+      sock.ev.on('connection.update', (update) => {
+        if (this.#link?.sock === sock) this.#onConnection(update)
+      })
       sock.ev.on('messages.upsert', ({ messages }) => {
         this.#inbox = this.#inbox
-          .then(() => this.#receive(messages))
+          .then(() => this.#receive(messages, sock))
           .catch((error) => this.logger.error({ err: error }, 'could not read incoming messages'))
       })
       // Left over from a QR code nobody scanned.
@@ -128,12 +149,15 @@ export class Session {
       // The wide margin is the white border scanners need, whatever colour the page is.
       this.#qr = QRCode.toDataURL(qr, { errorCorrectionLevel: 'L', margin: 4, width: 512 })
     }
-    if (isNewLogin) this.state = 'linking'
+    if (isNewLogin) {
+      this.state = 'linking'
+      if (this.#link.sock.user?.id && !this.#reserve()) return
+    }
     if (connection === 'open') {
+      if (!this.#reserve()) return
       this.state = 'linked'
       this.reason = null
       this.logger.info('linked')
-      this.onLinked(this)
     }
     if (connection === 'close') this.#onClose(lastDisconnect?.error?.output?.statusCode)
   }
@@ -163,6 +187,8 @@ export class Session {
   #end(reason, { logout = false } = {}) {
     const link = this.#link
     // Detach first, so closing the socket isn't mistaken for WhatsApp hanging up.
+    if (this.#phone) this.release(this.#phone)
+    this.#phone = null
     this.#link = null
     this.#qr = null
     this.state = 'unlinked'
@@ -172,7 +198,7 @@ export class Session {
     this.#ending = (async () => {
       if (logout && link.sock.user?.id) {
         await withTimeout(link.sock.logout(), LOGOUT_TIMEOUT_MS).catch(() => {
-          this.reason = 'remove_on_phone'
+          if (reason !== 'already_linked') this.reason = 'remove_on_phone'
         })
       }
       await link.close()
@@ -253,10 +279,9 @@ export class Session {
   }
 
   // Both upsert types matter: "notify" is live, "append" is what arrived while this service was down.
-  async #receive(messages) {
+  async #receive(messages, sock) {
     for (const message of messages) {
-      const sock = this.#link?.sock
-      if (!sock) return
+      if (!this.#phone || this.#link?.sock !== sock) return
       const { key } = message
       if (!key?.id || !isDirectChat(key.remoteJid) || this.#sentIds.has(key.id)) continue
       const { id, lid } = sock.user
@@ -265,6 +290,7 @@ export class Session {
       if (!content) continue
 
       const contact = await contactFor(key, sock.signalRepository.lidMapping)
+      if (this.#link?.sock !== sock) return
       const sentAt = toNumber(message.messageTimestamp) || Math.floor(Date.now() / 1000)
       if (key.fromMe && sentAt > (this.#ownerWrote.get(contact) ?? 0)) {
         remember(this.#ownerWrote, contact, sentAt)

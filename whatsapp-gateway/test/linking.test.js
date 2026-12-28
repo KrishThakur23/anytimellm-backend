@@ -117,16 +117,40 @@ test('cancelling before a scan does not try to log out', async (t) => {
   assert.deepEqual(await files(), [])
 })
 
-test('linking a number to a second workspace takes it from the first', async (t) => {
-  const { manager, sockets } = await makeManager(t)
-  await manager.connect(A)
-  sockets[A].link('919800000001')
+test('a second account cannot take a number and can retry after explicit unlink', async (t) => {
+  const { manager, sockets, events } = await makeManager(t)
+  const phone = '919800000001'
+  await Promise.all([manager.connect(A), manager.connect(B)])
+  sockets[A].link(phone)
+  const rejected = sockets[B]
+  rejected.user = { id: phone + ':42@s.whatsapp.net' }
+  rejected.update({ connection: 'open' })
+  assert.deepEqual(await status(manager, B), { status: 'unlinked', reason: 'already_linked', phone: null })
+  assert.equal(sockets[A].loggedOut, false)
+  assert.equal(rejected.loggedOut, true)
+  assert.equal((await manager.status(A)).status, 'linked')
+  await assert.rejects(manager.send(B, {}), /isn't connected/)
+  await manager.unlink(A)
   await manager.connect(B)
-  sockets[B].link('919800000001')
-  await eventually(async () => {
-    assert.deepEqual(await status(manager, A), { status: 'unlinked', reason: 'moved', phone: null })
-    assert.equal(sockets[A].loggedOut, true)
-  })
+  sockets[B].link(phone)
+  rejected.closeWith(401)
+  rejected.receive({ key: { id: 'old', remoteJid: '111@s.whatsapp.net' }, message: { conversation: 'old' } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(events, [])
+  assert.equal((await manager.status(B)).status, 'linked')
+})
+
+test('saved numbers stay reserved while reconnecting after restart', async (t) => {
+  const phone = '919800000001'
+  const { manager, sockets, dataDir } = await makeManager(t, { saved: { [A]: phone } })
+  await fs.writeFile(path.join(dataDir, A + '.db'), '')
+  await Promise.all([manager.restore(), manager.connect(B)])
+  sockets[B].link(phone)
+  assert.equal((await manager.status(B)).reason, 'already_linked')
+  sockets[A].update({ connection: 'open' })
+  assert.equal((await manager.status(A)).status, 'linked')
+  await manager.connect(B)
+  sockets[B].link('919800000002')
   assert.equal((await manager.status(B)).status, 'linked')
 })
 
@@ -151,4 +175,16 @@ test('shutting down keeps saved logins for the next start', async (t) => {
   assert.equal(sock.destroyed, true)
   assert.equal(sock.loggedOut, false)
   assert.equal((await files()).length, 2)
+})
+
+test('failed logout of a rejected device never releases the original account', async (t) => {
+  const { manager, sockets } = await makeManager(t)
+  await manager.connect(A)
+  sockets[A].link('919800000001')
+  await manager.connect(B)
+  sockets[B].logoutFails = true
+  sockets[B].link('919800000001')
+  await eventually(() => assert.equal(sockets[B].destroyed, true))
+  assert.equal((await manager.status(B)).reason, 'already_linked')
+  assert.equal((await manager.status(A)).status, 'linked')
 })
