@@ -3,8 +3,8 @@ import logging
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from slowapi import Limiter, _rate_limit_exceeded_handler
-from slowapi.util import get_remote_address
+from slowapi import _rate_limit_exceeded_handler
+from app.rate_limits import limiter
 from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
@@ -19,8 +19,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Setup Rate Limiting
-limiter = Limiter(key_func=get_remote_address, default_limits=["200/minute"])
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -42,27 +41,25 @@ async def lifespan(app: FastAPI):
         logger.info("Database tables initialized successfully.")
         
         # Safe migration: add column is_ai_paused if it does not exist and create indexes
-        from sqlalchemy import text
+        from sqlalchemy import inspect, text
         with engine.connect() as conn:
-            # Create users table if it does not exist
-            conn.execute(text("""
-                CREATE TABLE IF NOT EXISTS users (
-                    id UUID PRIMARY KEY,
-                    business_id UUID NOT NULL REFERENCES businesses(id) ON DELETE CASCADE,
-                    email VARCHAR(255) UNIQUE NOT NULL,
-                    hashed_password VARCHAR(255) NOT NULL,
-                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-                );
-            """))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_email ON users (email);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_users_business_id ON users (business_id);"))
+            inspector = inspect(conn)
+            if engine.dialect.name == "postgresql":
+                conn.execute(text("SET LOCAL lock_timeout = '5s'"))
 
-            # Helper to safely add column depending on the database dialect
+            # PostgreSQL still takes table locks for redundant IF NOT EXISTS DDL.
+            def ensure_index(table, column):
+                name = f"ix_{table}_{column}"
+                if not any(i["name"] == name for i in inspector.get_indexes(table)):
+                    conn.execute(text(f"CREATE INDEX IF NOT EXISTS {name} ON {table} ({column})"))
+
+            ensure_index("users", "email")
+            ensure_index("users", "business_id")
+
             def safe_add_column(table, column, definition):
+                if any(c["name"] == column for c in inspector.get_columns(table)):
+                    return
                 if engine.dialect.name == "sqlite":
-                    from sqlalchemy import inspect
-                    if any(c["name"] == column for c in inspect(conn).get_columns(table)):
-                        return
                     # SQLite cannot add a UNIQUE column directly.
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {definition.removesuffix(' UNIQUE')};"))
                     if definition.endswith(" UNIQUE"):
@@ -82,15 +79,15 @@ async def lifespan(app: FastAPI):
             safe_add_column("documents", "is_shared", "BOOLEAN NOT NULL DEFAULT FALSE")
             
             # Create missing indexes for critical foreign keys and filter fields
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_documents_business_id ON documents (business_id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_catalogs_business_id ON catalogs (business_id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_business_id ON customers (business_id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_customers_phone_number ON customers (phone_number);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_conversations_business_id ON conversations (business_id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_conversations_customer_id ON conversations (customer_id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_messages_conversation_id ON messages (conversation_id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_business_id ON orders (business_id);"))
-            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_orders_customer_id ON orders (customer_id);"))
+            ensure_index("documents", "business_id")
+            ensure_index("catalogs", "business_id")
+            ensure_index("customers", "business_id")
+            ensure_index("customers", "phone_number")
+            ensure_index("conversations", "business_id")
+            ensure_index("conversations", "customer_id")
+            ensure_index("messages", "conversation_id")
+            ensure_index("orders", "business_id")
+            ensure_index("orders", "customer_id")
             
             conn.commit()
             
@@ -112,14 +109,13 @@ async def lifespan(app: FastAPI):
         raise
 
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
-    from app.services.billing_jobs import sweep_expired_subscriptions, generate_daily_usage_snapshots, retry_failed_webhooks
+    from app.services.billing_jobs import sweep_expired_subscriptions, generate_daily_usage_snapshots
 
     from app.services.class_schedule import sync_all
     from app.services.leads import send_alerts
 
     scheduler = AsyncIOScheduler()
     scheduler.add_job(sweep_expired_subscriptions, 'interval', hours=1)
-    scheduler.add_job(retry_failed_webhooks, 'interval', minutes=15)
     scheduler.add_job(generate_daily_usage_snapshots, 'cron', hour=0, minute=5)
     scheduler.add_job(sync_all, 'interval', minutes=15)
     scheduler.add_job(send_alerts, 'interval', minutes=1)
@@ -163,7 +159,12 @@ async def security_and_logging_middleware(request: Request, call_next):
     
     # Enforce global payload size limit via header
     content_length = request.headers.get('content-length')
-    if content_length and int(content_length) > MAX_BODY_SIZE:
+    max_bytes = MAX_BODY_SIZE
+    if path.startswith(("/api/auth/", "/api/chat/", "/api/billing/")):
+        max_bytes = 1024 * 1024
+    if content_length and (not content_length.isascii() or not content_length.isdigit() or len(content_length) > 12):
+        return JSONResponse(status_code=400, content={"detail": "Invalid content length."})
+    if content_length and int(content_length) > max_bytes:
         logger.warning(f"Rejected oversized payload: {content_length} bytes from {request.client.host}")
         return JSONResponse(status_code=413, content={"detail": "Payload too large."})
 
@@ -175,16 +176,17 @@ async def security_and_logging_middleware(request: Request, call_next):
         message = await receive_()
         if message.get("type") == "http.request":
             bytes_received += len(message.get("body", b""))
-            if bytes_received > MAX_BODY_SIZE:
+            if bytes_received > max_bytes:
                 raise HTTPException(status_code=413, detail="Payload too large.")
         return message
     request._receive = receive_with_limit
 
-    print(f"\n>>> [REQUEST START] {method} {path}")
+
     try:
         response = await call_next(request)
         process_time = (time.time() - start_time) * 1000
-        print(f"<<< [REQUEST END] {method} {path} -> Status {response.status_code} ({process_time:.2f}ms)\n")
+        if process_time > 2000:
+            logger.warning("Slow %s request (%d ms)", method, process_time)
     except Exception as e:
         process_time = (time.time() - start_time) * 1000
         logger.error(f"<<< [REQUEST ERROR] {method} {path} -> {e} ({process_time:.2f}ms)\n", exc_info=True)

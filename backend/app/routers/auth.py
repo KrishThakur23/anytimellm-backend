@@ -1,21 +1,21 @@
 import logging
 import asyncio
-import jwt
+import time
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, joinedload, selectinload
 from uuid import UUID
 from typing import List
 
-from sqlalchemy import func
+from sqlalchemy import func, select, tuple_
 from app.database import get_db
 from app.models import Booking, Business, CalendarSettings, Catalog, Order, Conversation, Message, Document
 from app.schemas import BusinessCreate, BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
 from app.services import calendar
 from app.services.conversations import add_agent_message, notify_order_customer, open_whatsapp_conversation, pause_ai
-from app.services.security import get_current_user
+from app.services.security import get_current_user, is_token_revoked
+from fastapi.concurrency import run_in_threadpool
 from app.services.whatsapp import send_whatsapp_message, whatsapp_contact
-from app.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +55,52 @@ def get_business_details(
         raise HTTPException(status_code=404, detail="Business not found.")
     return biz
 
+def order_metrics(db, business_id, since):
+    from decimal import Decimal, InvalidOperation
+    orders = db.query(Order.details).filter(
+        Order.business_id == business_id, Order.status == "confirmed", Order.created_at >= since
+    ).yield_per(200)
+    totals = {}
+    count = 0
+    revenue = Decimal(0)
+    for (details,) in orders:
+        count += 1
+        items = details.get("items") if isinstance(details, dict) else None
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("product") or item.get("item") or "Other")
+            try:
+                price = Decimal(str(item.get("price", item.get("price_per_unit", item.get("amount")))))
+                quantity = Decimal(str(item.get("quantity", item.get("qty", 1))))
+            except (InvalidOperation, ValueError):
+                continue
+            if not (price.is_finite() and quantity.is_finite() and 0 <= price <= 10**12 and 0 < quantity <= 10**9):
+                continue
+            amount = price * quantity
+            revenue += amount
+            row = totals.setdefault(name, {"name": name, "quantity": 0, "revenue": Decimal(0)})
+            row["quantity"] += quantity
+            row["revenue"] += amount
+    top = sorted(totals.values(), key=lambda row: row["revenue"], reverse=True)[:5]
+    return {"orderCount": count, "revenue": float(revenue), "topItems": top}
+
+
+@router.get("/{business_id}/analytics")
+def analytics(business_id: UUID, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+    from datetime import datetime, timedelta, timezone
+    if current_user.business_id != business_id:
+        raise HTTPException(status_code=403, detail="Not authorized.")
+    since = datetime.now(timezone.utc) - timedelta(days=30)
+    total, paused = db.query(
+        func.count(Conversation.id), func.count(Conversation.id).filter(Conversation.is_ai_paused.is_(True))
+    ).filter(Conversation.business_id == business_id, Conversation.channel == "whatsapp",
+             Conversation.status == "active").one()
+    return {**order_metrics(db, business_id, since), "totalChats": total, "paused": paused}
+
+
 @router.get("/{business_id}/stats")
 def get_business_stats(
     business_id: UUID,
@@ -89,53 +135,15 @@ def get_business_stats(
     
     from datetime import datetime, timedelta, timezone
     cutoff_24h = datetime.now(timezone.utc) - timedelta(hours=24)
-    active_convs = db.query(Conversation).filter(Conversation.business_id == business_id, Conversation.status == "active").all()
-    followups_due = 0
-    for conv in active_convs:
-        has_cust_msg = db.query(Message).filter(Message.conversation_id == conv.id, Message.sender == "customer").first() is not None
-        if not has_cust_msg:
-            continue
-        has_recent_agent = db.query(Message).filter(
-            Message.conversation_id == conv.id,
-            Message.sender == "agent",
-            Message.created_at >= cutoff_24h
-        ).first() is not None
-        if not has_recent_agent:
-            followups_due += 1
-            
+    followups_due = db.query(func.count(Conversation.id)).filter(
+        Conversation.business_id == business_id, Conversation.status == "active",
+        Conversation.messages.any(Message.sender == "customer"),
+        ~Conversation.messages.any((Message.sender == "agent") & (Message.created_at >= cutoff_24h)),
+    ).scalar()
+
     today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    confirmed_orders_today = db.query(Order).filter(
-        Order.business_id == business_id,
-        Order.status == "confirmed",
-        Order.created_at >= today_start
-    ).all()
-    revenue_today = 0.0
-    for order in confirmed_orders_today:
-        details = order.details or {}
-        items = details.get("items", [])
-        if isinstance(items, list):
-            for item in items:
-                if isinstance(item, dict):
-                    price = item.get("price") or item.get("price_per_unit") or item.get("amount")
-                    qty = item.get("quantity") or item.get("qty") or 1
-                    if price is not None:
-                        try:
-                            revenue_today += float(price) * float(qty)
-                        except (ValueError, TypeError):
-                            pass
-                    else:
-                        item_name = item.get("name") or item.get("item") or item.get("product")
-                        if item_name:
-                            catalog_item = db.query(Catalog).filter(
-                                Catalog.business_id == business_id,
-                                Catalog.name == item_name
-                            ).first()
-                            if catalog_item and catalog_item.price:
-                                try:
-                                    revenue_today += float(catalog_item.price) * float(qty)
-                                except (ValueError, TypeError):
-                                    pass
-                                    
+    revenue_today = order_metrics(db, business_id, today_start)["revenue"]
+
     orders_count = (
         db.query(func.count(Order.id))
         .filter(Order.business_id == business_id)
@@ -154,7 +162,7 @@ def get_business_stats(
         Conversation.status == "closed",
         Conversation.is_ai_paused == False
     ).scalar() or 0
-    ai_resolution_rate = 100.0
+    ai_resolution_rate = None
     if total_closed > 0:
         ai_resolution_rate = round((autonomous_closed / total_closed) * 100.0, 1)
         
@@ -260,7 +268,7 @@ def add_catalog_item(
 def get_business_catalog(
     business_id: UUID,
     page: int = Query(1, ge=1),
-    limit: int = Query(10, ge=1),
+    limit: int = Query(10, ge=1, le=100),
     current_user = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -289,7 +297,7 @@ def get_business_catalog(
 def get_business_orders(
     business_id: UUID,
     page: int = Query(1, ge=1),
-    limit: int = Query(10, ge=1),
+    limit: int = Query(10, ge=1, le=100),
     current_user = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -403,11 +411,49 @@ async def update_order_status(
     )
 
 
+CHAT_BATCH = 30
+
+
+def recent_messages(db, conversation_ids):
+    """Limit each thread before combining results. Never fetch the entire transcript."""
+    if not conversation_ids:
+        return {}
+    rank = func.row_number().over(
+        partition_by=Message.conversation_id, order_by=(Message.created_at.desc(), Message.id.desc())
+    ).label("position")
+    rows = select(Message.id, Message.conversation_id, Message.sender, Message.content,
+                  Message.created_at, rank).where(Message.conversation_id.in_(conversation_ids)).subquery()
+    query = select(rows).where(rows.c.position <= CHAT_BATCH + 1).order_by(rows.c.position.desc())
+    result = {cid: [] for cid in conversation_ids}
+    for row in db.execute(query):
+        result[row.conversation_id].append(MessageOut.model_validate(row))
+    return result
+
+
+@router.get("/{business_id}/chats/{conversation_id}/history")
+def chat_history(business_id: UUID, conversation_id: UUID, before: UUID,
+                 current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+    if current_user.business_id != business_id:
+        raise HTTPException(status_code=403, detail="Not authorized.")
+    cursor = db.query(Message).join(Conversation).filter(
+        Conversation.business_id == business_id, Conversation.channel == "whatsapp",
+        Message.conversation_id == conversation_id, Message.id == before,
+    ).first()
+    if not cursor:
+        raise HTTPException(status_code=404, detail="Message not found.")
+    rows = db.query(Message).filter(
+        Message.conversation_id == conversation_id,
+        tuple_(Message.created_at, Message.id) < tuple_(cursor.created_at, cursor.id),
+    ).order_by(Message.created_at.desc(), Message.id.desc()).limit(CHAT_BATCH + 1).all()
+    return {"messages": [MessageOut.model_validate(m) for m in reversed(rows[:CHAT_BATCH])],
+            "has_older": len(rows) > CHAT_BATCH}
+
+
 @router.get("/{business_id}/chats", response_model=PaginatedConversation)
 def get_business_chats(
     business_id: UUID,
     page: int = Query(1, ge=1),
-    limit: int = Query(10, ge=1),
+    limit: int = Query(10, ge=1, le=100),
     current_user = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -427,27 +473,18 @@ def get_business_chats(
     conversations = (
         db.query(Conversation)
         .filter(Conversation.business_id == business_id, Conversation.channel == "whatsapp")
-        .options(joinedload(Conversation.customer), selectinload(Conversation.messages))
-        .order_by(Conversation.created_at.desc())
+        .options(joinedload(Conversation.customer))
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
         .offset((page - 1) * limit)
         .limit(limit)
         .all()
     )
     
+    histories = recent_messages(db, [conv.id for conv in conversations])
     out = []
     for conv in conversations:
-        # Load associated messages sorted in chronological order (done in-memory to avoid N+1 query)
-        msgs = sorted(conv.messages, key=lambda m: m.created_at)
-        mapped_msgs = [
-            MessageOut(
-                id=m.id,
-                conversation_id=m.conversation_id,
-                sender=m.sender,
-                content=m.content,
-                created_at=m.created_at
-            ) for m in msgs
-        ]
-        
+        msgs = histories[conv.id]
+        mapped_msgs = msgs[-CHAT_BATCH:]
         last_msg = mapped_msgs[-1].content if mapped_msgs else "No messages"
         
         out.append(ConversationOut(
@@ -461,6 +498,7 @@ def get_business_chats(
             customer_phone=conv.customer.phone_number if conv.customer else "Unknown Phone",
             last_message_content=last_msg,
             messages=mapped_msgs,
+            has_older=len(msgs) > CHAT_BATCH,
             is_ai_paused=conv.is_ai_paused,
             ai_pause_reason=conv.ai_pause_reason,
             ai_paused_at=conv.ai_paused_at
@@ -477,27 +515,20 @@ def get_business_chats(
 async def chat_stream(
     business_id: UUID,
     request: Request,
-    token: str = Query(..., description="Authentication token passed via query param for EventSource compatibility"),
-    db: Session = Depends(get_db)
+    current_user = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """
-    Server-Sent Events (SSE) endpoint to push real-time refresh signals to the client
-    when new messages are received in any chat for this business.
-    """
-    # 1. Verify token & permissions
-    try:
-        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
-        user_id_str = payload.get("user_id")
-        user_biz_id_str = payload.get("business_id")
-        if not user_id_str or not user_biz_id_str:
-            raise HTTPException(status_code=401, detail="Invalid token payload")
-        
-        if UUID(user_biz_id_str) != business_id:
-            raise HTTPException(status_code=403, detail="Not authorized to access this business.")
-    except Exception:
-        raise HTTPException(status_code=401, detail="Unauthorized")
+    if current_user.business_id != business_id:
+        raise HTTPException(status_code=403, detail="Not authorized.")
+    payload = request.state.access_claims
+    # Release the connection before streaming, even on FastAPI versions with late dependency cleanup.
+    db.close()
 
-    # 2. Generator that monitors messages via PubSub
+    def revoked():
+        from app.database import SessionLocal
+        with SessionLocal() as session:
+            return is_token_revoked(session, payload["jti"])
+
     async def event_generator():
         from app.services.pubsub import chat_pubsub
         
@@ -506,13 +537,18 @@ async def chat_stream(
         
         try:
             while True:
+                remaining = payload["exp"] - time.time()
+                if remaining <= 0:
+                    break
                 # If the client disconnected, clean up immediately
                 if await request.is_disconnected():
                     break
                 
                 try:
                     # Wait for a publish signal (suspends execution, 0% CPU/DB load)
-                    msg = await asyncio.wait_for(queue.get(), timeout=30.0)
+                    msg = await asyncio.wait_for(queue.get(), timeout=min(remaining, 25.0))
+                    if time.time() >= payload["exp"] or await run_in_threadpool(revoked):
+                        break
                     yield f"data: {msg}\n\n"
                 except asyncio.TimeoutError:
                     # Send a heartbeat comment to keep EventSource connection alive
@@ -523,7 +559,7 @@ async def chat_stream(
             # Always clean up listener queue on disconnect
             chat_pubsub.unsubscribe(str(business_id), queue)
             
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(event_generator(), media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @router.post("/{business_id}/chats/{conversation_id}/messages", response_model=MessageOut)
@@ -596,23 +632,8 @@ def update_conversation_status(
         db.commit()
         db.refresh(conv)
         
-        # Load associated messages in chronological order
-        msgs = (
-            db.query(Message)
-            .filter(Message.conversation_id == conv.id)
-            .order_by(Message.created_at.asc())
-            .all()
-        )
-        mapped_msgs = [
-            MessageOut(
-                id=m.id,
-                conversation_id=m.conversation_id,
-                sender=m.sender,
-                content=m.content,
-                created_at=m.created_at
-            ) for m in msgs
-        ]
-        
+        msgs = recent_messages(db, [conv.id])[conv.id]
+        mapped_msgs = msgs[-CHAT_BATCH:]
         last_msg = mapped_msgs[-1].content if mapped_msgs else "No messages"
         
         return ConversationOut(
@@ -626,6 +647,7 @@ def update_conversation_status(
             customer_phone=conv.customer.phone_number if conv.customer else "Unknown Phone",
             last_message_content=last_msg,
             messages=mapped_msgs,
+            has_older=len(msgs) > CHAT_BATCH,
             is_ai_paused=conv.is_ai_paused
         )
     except Exception as e:
@@ -664,21 +686,12 @@ async def initiate_new_chat(
     conv_out = (
         db.query(Conversation)
         .filter(Conversation.id == conv.id)
-        .options(joinedload(Conversation.customer), selectinload(Conversation.messages))
+        .options(joinedload(Conversation.customer))
         .first()
     )
     
-    msgs = sorted(conv_out.messages, key=lambda m: m.created_at)
-    mapped_msgs = [
-        MessageOut(
-            id=m.id,
-            conversation_id=m.conversation_id,
-            sender=m.sender,
-            content=m.content,
-            created_at=m.created_at
-        ) for m in msgs
-    ]
-    
+    msgs = recent_messages(db, [conv_out.id])[conv_out.id]
+    mapped_msgs = msgs[-CHAT_BATCH:]
     return ConversationOut(
         id=conv_out.id,
         business_id=conv_out.business_id,
@@ -690,6 +703,7 @@ async def initiate_new_chat(
         customer_phone=conv_out.customer.phone_number if conv_out.customer else "Unknown Phone",
         last_message_content=payload.message,
         messages=mapped_msgs,
+        has_older=len(msgs) > CHAT_BATCH,
         is_ai_paused=conv_out.is_ai_paused,
         ai_pause_reason=conv_out.ai_pause_reason,
         ai_paused_at=conv_out.ai_paused_at

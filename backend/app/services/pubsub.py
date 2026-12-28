@@ -1,46 +1,47 @@
+"""Single-worker chat invalidations. Each subscriber needs at most one pending refresh."""
 import asyncio
-import logging
-from collections import defaultdict
-from typing import Dict, Set
+from threading import Lock
 
-logger = logging.getLogger(__name__)
 
 class ChatPubSub:
-    """
-    An in-memory Pub/Sub broker to handle real-time message notification events
-    across separate FastAPI request contexts (webhooks vs SSE streams) without polling.
-    """
     def __init__(self):
-        # Maps business_id (string) to a set of active asyncio.Queues
-        self._listeners: Dict[str, Set[asyncio.Queue]] = defaultdict(set)
+        self._listeners = {}
+        self._pending = set()
+        self._lock = Lock()
 
     def subscribe(self, business_id: str) -> asyncio.Queue:
-        """Register a new connection queue for a business workspace."""
-        queue = asyncio.Queue()
-        self._listeners[business_id].add(queue)
-        logger.info(f"[PUBSUB] Subscribed listener to business: {business_id}. Active listeners for this biz: {len(self._listeners[business_id])}")
+        loop = asyncio.get_running_loop()
+        queue = asyncio.Queue(maxsize=1)
+        with self._lock:
+            self._listeners.setdefault(business_id, {})[queue] = loop
         return queue
 
     def unsubscribe(self, business_id: str, queue: asyncio.Queue):
-        """Remove a connection queue when the client disconnects."""
-        if business_id in self._listeners:
-            self._listeners[business_id].discard(queue)
-            if not self._listeners[business_id]:
-                del self._listeners[business_id]
-            logger.info(f"[PUBSUB] Unsubscribed listener from business: {business_id}. Remaining listeners: {len(self._listeners.get(business_id, set()))}")
+        with self._lock:
+            listeners = self._listeners.get(business_id)
+            if listeners:
+                listeners.pop(queue, None)
+                if not listeners:
+                    del self._listeners[business_id]
+            self._pending.discard(queue)
+
+    def _deliver(self, queue, message):
+        with self._lock:
+            self._pending.discard(queue)
+        if not queue.full():
+            queue.put_nowait(message)
 
     def publish(self, business_id: str, message: str = "refresh"):
-        """Distribute a notification message to all active listening queues of a business."""
-        listeners = self._listeners.get(business_id, set())
-        if not listeners:
-            return
-            
-        logger.info(f"[PUBSUB] Publishing '{message}' to {len(listeners)} listeners for business: {business_id}")
-        for queue in list(listeners):
-            try:
-                queue.put_nowait(message)
-            except Exception as e:
-                logger.error(f"[PUBSUB] Error putting message into queue: {e}")
+        # Sync endpoints can publish from worker threads. Only the owning loop touches its queue.
+        with self._lock:
+            for queue, loop in self._listeners.get(business_id, {}).items():
+                if queue in self._pending:
+                    continue
+                self._pending.add(queue)
+                try:
+                    loop.call_soon_threadsafe(self._deliver, queue, message)
+                except RuntimeError:
+                    self._pending.discard(queue)
 
-# Global singleton instance
+
 chat_pubsub = ChatPubSub()

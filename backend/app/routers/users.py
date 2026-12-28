@@ -6,9 +6,10 @@ import jwt
 
 from app.config import settings
 from app.database import get_db
-from app.models import Business, User
+from app.rate_limits import limiter
+from app.models import Business, User, RevokedToken
 from app.schemas import UserRegister, UserLogin, TokenOut, UserOut, BusinessOut, GoogleAuthPayload, GoogleAuthResponse
-from app.services.security import hash_password, verify_password, create_access_token, create_refresh_token, revoke_token, is_token_revoked, get_current_user
+from app.services.security import hash_password, verify_password, create_access_token, create_refresh_token, is_token_revoked, get_current_user
 
 
 logger = logging.getLogger(__name__)
@@ -16,7 +17,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/auth", tags=["User Authentication"])
 
 @router.post("/register", response_model=TokenOut, status_code=status.HTTP_201_CREATED)
-def register_user(payload: UserRegister, response: Response, db: Session = Depends(get_db)):
+@limiter.limit("6/minute")
+def register_user(request: Request, payload: UserRegister, response: Response, db: Session = Depends(get_db)):
     """Register a new business tenant and its primary administrator account."""
     # Check if user email already exists
     existing_user = db.query(User).filter(User.email == payload.email.lower().strip()).first()
@@ -35,8 +37,7 @@ def register_user(payload: UserRegister, response: Response, db: Session = Depen
             }
         )
         db.add(new_biz)
-        db.commit()
-        db.refresh(new_biz)
+        db.flush()
 
         # Create Admin User linked to Business
         new_user = User(
@@ -74,7 +75,8 @@ def register_user(payload: UserRegister, response: Response, db: Session = Depen
         )
 
 @router.post("/login", response_model=TokenOut)
-def login_user(payload: UserLogin, response: Response, db: Session = Depends(get_db)):
+@limiter.limit("15/minute")
+def login_user(request: Request, payload: UserLogin, response: Response, db: Session = Depends(get_db)):
     """Log in as an administrator to retrieve access tokens for console management."""
     user = db.query(User).filter(User.email == payload.email.lower().strip()).first()
     if not user or not verify_password(payload.password, user.hashed_password):
@@ -118,12 +120,14 @@ def refresh_token(request: Request, db: Session = Depends(get_db)):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type.")
         
         jti = payload.get("jti")
-        if jti and is_token_revoked(jti):
+        if not jti or is_token_revoked(db, jti):
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token has been revoked.")
         
         user_id_str = payload.get("user_id")
         business_id_str = payload.get("business_id")
-        if not user_id_str or not business_id_str:
+        if not user_id_str or not business_id_str or not db.query(User.id).filter(
+            User.id == UUID(user_id_str), User.business_id == UUID(business_id_str)
+        ).first():
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token payload.")
             
         token_data = {
@@ -141,17 +145,21 @@ def refresh_token(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired refresh token.")
 
 @router.post("/logout")
-def logout(request: Request, response: Response):
-    """Invalidate session by clearing cookies and revoking refresh token."""
-    refresh_token_cookie = request.cookies.get("refresh_token")
-    if refresh_token_cookie:
+def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+    from datetime import datetime, timezone
+
+    authorization = request.headers.get("authorization", "")
+    tokens = {request.cookies.get("refresh_token"), authorization.removeprefix("Bearer ")}
+    for token in tokens:
+        if not token:
+            continue
         try:
-            payload = jwt.decode(refresh_token_cookie, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
-            jti = payload.get("jti")
-            if jti:
-                revoke_token(jti)
-        except Exception:
-            pass
+            claims = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM],
+                                options={"require": ["exp", "jti"]})
+        except jwt.PyJWTError:
+            continue
+        db.merge(RevokedToken(jti=claims["jti"], expires_at=datetime.fromtimestamp(claims["exp"], timezone.utc)))
+    db.commit()
     response.delete_cookie("refresh_token")
     return {"detail": "Logged out successfully."}
 
@@ -165,20 +173,6 @@ def get_user_business(current_user: User = Depends(get_current_user), db: Sessio
 
 
 def verify_google_token(token: str, client_id: str):
-    """Verifies a Google ID token (JWT) using Google API Client Library, with a local fallback for mock testing."""
-    if not client_id or "mock" in client_id or token.startswith("mock_token_"):
-        print(f"[GOOGLE AUTH] Bypassing token verification (Mock Mode). Client ID: {client_id}")
-        parts = token.split("_")
-        email = "test-google@example.com"
-        name = "Test Google User"
-        if len(parts) >= 4:
-            email = parts[2]
-            name = parts[3]
-        elif len(parts) >= 3:
-            email = parts[1]
-            name = parts[2]
-        return {"email": email, "name": name}
-    
     from google.oauth2 import id_token
     from google.auth.transport import requests as google_requests
     
@@ -188,20 +182,25 @@ def verify_google_token(token: str, client_id: str):
         client_id,
         clock_skew_in_seconds=60
     )
+    if idinfo.get("email_verified") is not True:
+        raise ValueError("Unverified email")
     return idinfo
 
 
 @router.post("/google", response_model=GoogleAuthResponse)
-def google_auth(payload: GoogleAuthPayload, response: Response, db: Session = Depends(get_db)):
+@limiter.limit("15/minute")
+def google_auth(request: Request, payload: GoogleAuthPayload, response: Response, db: Session = Depends(get_db)):
     """Authenticate via Google Sign-In. Registers user and business if registration is not yet completed."""
     from app.config import settings
     
+    if not settings.GOOGLE_CLIENT_ID.strip():
+        raise HTTPException(status_code=503, detail="Google sign-in is not configured.")
     try:
         idinfo = verify_google_token(payload.credential, settings.GOOGLE_CLIENT_ID)
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=f"Google authentication failed: {str(e)}"
+            detail="Google authentication failed."
         )
         
     email = idinfo.get("email", "").lower().strip()
@@ -243,8 +242,7 @@ def google_auth(payload: GoogleAuthPayload, response: Response, db: Session = De
             }
         )
         db.add(new_biz)
-        db.commit()
-        db.refresh(new_biz)
+        db.flush()
         
         import secrets
         random_pwd = secrets.token_urlsafe(32)

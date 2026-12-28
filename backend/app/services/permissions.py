@@ -32,12 +32,10 @@ def check_subscription_expiry(db: Session, business_id: UUID) -> Subscription:
 
     if sub.status == "past_due" and sub.updated_at:
         # Check if 24-hour grace period has passed
-        compare_time = datetime.now(timezone.utc)
-        if sub.updated_at.tzinfo:
-            from datetime import timezone
-            compare_time = datetime.now(timezone.utc)
-            
-        if (compare_time - sub.updated_at) > timedelta(hours=24):
+        updated = sub.updated_at
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=timezone.utc)
+        if now - updated > timedelta(hours=24):
             sub.status = "expired"
             sub.subscription_status_reason = "grace_period_ended"
             db.commit()

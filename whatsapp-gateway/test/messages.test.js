@@ -69,12 +69,13 @@ test('reports replies the owner types on the phone, but not the ones sent from h
 test('says when the owner last wrote to a contact from the phone', async (t) => {
   const { sock, events } = await linked(t)
   sock.receive(textFrom(CUSTOMER, 'Can you deliver flour?', { fromMe: true }))
+  sock.receive({ ...textFrom(CUSTOMER, 'Delayed', { fromMe: true }), messageTimestamp: 1_799_990_000 })
   sock.receive(textFrom(CUSTOMER, 'Yes, tomorrow'))
   sock.receive(textFrom('919833333333@s.whatsapp.net', 'Are you open?'))
-  await eventually(() => assert.equal(events.length, 3))
+  await eventually(() => assert.equal(events.length, 4))
   assert.deepEqual(
     events.map((event) => event.owner_wrote_at),
-    [null, 1_800_000_000, null]
+    [null, null, 1_800_000_000, null]
   )
 })
 

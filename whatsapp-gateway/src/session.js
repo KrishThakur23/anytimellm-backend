@@ -266,7 +266,9 @@ export class Session {
 
       const contact = await contactFor(key, sock.signalRepository.lidMapping)
       const sentAt = toNumber(message.messageTimestamp) || Math.floor(Date.now() / 1000)
-      if (key.fromMe) remember(this.#ownerWrote, contact, sentAt)
+      if (key.fromMe && sentAt > (this.#ownerWrote.get(contact) ?? 0)) {
+        remember(this.#ownerWrote, contact, sentAt)
+      }
 
       this.backend.deliver({
         business_id: this.id,

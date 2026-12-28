@@ -16,10 +16,13 @@ def sweep_expired_subscriptions():
     logger.info("Running background sweep for expired subscriptions...")
     db = SessionLocal()
     try:
+        from app.models import RevokedToken
+        db.query(RevokedToken).filter(RevokedToken.expires_at <= func.now()).delete(synchronize_session=False)
+        db.commit()
         from app.services.permissions import check_subscription_expiry
         
-        # Find all active or past_due subscriptions
-        subs = db.query(Subscription).filter(Subscription.status.in_(["active", "past_due"])).all()
+        # Only past-due subscriptions have a grace period.
+        subs = db.query(Subscription).filter(Subscription.status == "past_due").all()
         for sub in subs:
             # We rely on the core logic function to enforce the 24h grace period
             check_subscription_expiry(db, sub.business_id)
@@ -82,75 +85,5 @@ def generate_daily_usage_snapshots():
                 
     except Exception as e:
         logger.error(f"Error in generate_daily_usage_snapshots setup: {e}")
-    finally:
-        db.close()
-
-def retry_failed_webhooks():
-    """
-    Idempotent job to retry webhook events that failed to process.
-    """
-    logger.info("Retrying failed webhooks...")
-    db = SessionLocal()
-    try:
-        failed_events = db.query(BillingWebhookEvent).filter(
-            BillingWebhookEvent.status == "failed",
-            BillingWebhookEvent.retry_count < 3
-        ).all()
-        
-        for event in failed_events:
-            try:
-                from app.services.billing.provider_interface import get_billing_provider
-                from uuid import UUID
-                from app.models import AuditLog
-
-                provider = get_billing_provider(event.provider)
-                event_type, business_id_str = provider.parse_webhook_event(event.payload)
-                
-                processed = False
-                if business_id_str:
-                    business_uuid = UUID(business_id_str)
-                    sub = db.query(Subscription).filter(Subscription.business_id == business_uuid).first()
-                    
-                    if sub:
-                        if event_type == "subscription.charged" or event_type == "payment.captured":
-                            sub.status = "active"
-                            sub.subscription_status_reason = "payment_successful"
-                            event.status = "processed"
-                            
-                            audit = AuditLog(
-                                business_id=business_uuid,
-                                action="payment_processed",
-                                entity_type="subscription",
-                                entity_id=str(sub.id),
-                                details={"event": event_type}
-                            )
-                            db.add(audit)
-                            processed = True
-                            
-                        elif event_type == "subscription.halted" or event_type == "payment.failed":
-                            sub.status = "past_due"
-                            sub.subscription_status_reason = "payment_failed"
-                            event.status = "processed"
-                            processed = True
-                        
-                        if processed:
-                            from datetime import timezone
-                            event.processed_at = datetime.now(timezone.utc)
-
-                if not processed:
-                    event.retry_count += 1
-                    # If it has failed 3 times it will stay failed as picked up by the outer query
-                    
-                db.commit()
-            except Exception as loop_e:
-                logger.error(f"Error processing webhook {event.id}: {loop_e}")
-                db.rollback()
-                
-    except Exception as e:
-        import sqlalchemy.exc
-        logger.error(f"Critical error retrying failed webhooks: {e}")
-        db.rollback()
-        if isinstance(e, sqlalchemy.exc.SQLAlchemyError):
-            raise # Re-raise database errors so APScheduler registers the failure
     finally:
         db.close()

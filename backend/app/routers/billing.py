@@ -28,83 +28,53 @@ async def receive_billing_webhook(
     Receives webhooks from billing providers (Razorpay, Stripe), verifies signature,
     and logs them to BillingWebhookEvent for idempotency and asynchronous processing.
     """
-    payload_bytes = await request.body()
-    payload_str = payload_bytes.decode("utf-8")
-    
+    try:
+        provider = get_billing_provider(provider_name)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Unsupported billing provider.")
+    secret = settings.RAZORPAY_WEBHOOK_SECRET
+    if not secret.strip():
+        raise HTTPException(status_code=503, detail="Billing webhooks are not configured.")
+    raw = await request.body()
+    if len(raw) > 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Billing payload too large.")
+    try:
+        payload_str = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="Invalid billing payload.")
+    if not provider.verify_webhook_signature(payload_str, x_razorpay_signature, secret):
+        raise HTTPException(status_code=403, detail="Invalid signature")
     try:
         payload_dict = json.loads(payload_str)
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(payload_dict, dict) or not isinstance(payload_dict.get("event"), str):
+        raise HTTPException(status_code=400, detail="Invalid billing event.")
 
-    try:
-        provider = get_billing_provider(provider_name)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-
-    # 1. Signature Verification
-    # Currently hardcoded for razorpay header. A real implementation would map headers.
-    signature = x_razorpay_signature
-    secret = settings.RAZORPAY_WEBHOOK_SECRET if hasattr(settings, 'RAZORPAY_WEBHOOK_SECRET') else "secret"
+    event_type = payload_dict["event"]
     
-    if not provider.verify_webhook_signature(payload_str, signature, secret):
-        logger.warning(f"Invalid webhook signature from provider: {provider_name}")
-        raise HTTPException(status_code=403, detail="Invalid signature")
-
-    # 2. Parse basic details
-    event_type, business_id_str = provider.parse_webhook_event(payload_dict)
-    
-    # Check idempotency
-    event_id = payload_dict.get("id") or str(uuid.uuid4()) # Ideally provider event ID
-    # In a full implementation, you'd check if this exact provider event ID was already processed.
-
-    # 3. Store in DB
+    # The same signed body must never apply a second subscription transition.
+    from sqlalchemy.exc import IntegrityError
+    event_id = uuid.uuid5(uuid.NAMESPACE_URL, "razorpay:" + payload_str)
     webhook_event = BillingWebhookEvent(
-        provider=provider_name,
+        id=event_id,
+        provider=provider_name.lower(),
         event_type=event_type,
         payload=payload_dict,
         status="pending"
     )
     db.add(webhook_event)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        if db.get(BillingWebhookEvent, event_id):
+            return {"status": "duplicate"}
+        raise
+
+    # Provider notes alone cannot establish workspace ownership.
+    webhook_event.status = "ignored"
     db.commit()
-    db.refresh(webhook_event)
-
-    # 4. Synchronous Processing (For MVP, we process immediately. In scale, use a worker queue)
-    if business_id_str:
-        try:
-            business_uuid = UUID(business_id_str)
-            sub = db.query(Subscription).filter(Subscription.business_id == business_uuid).first()
-            
-            if sub:
-                # Naive handling example
-                if event_type == "subscription.charged" or event_type == "payment.captured":
-                    sub.status = "active"
-                    sub.subscription_status_reason = "payment_successful"
-                    webhook_event.status = "processed"
-                    
-                    audit = AuditLog(
-                        business_id=business_uuid,
-                        action="payment_processed",
-                        entity_type="subscription",
-                        entity_id=str(sub.id),
-                        details={"event": event_type}
-                    )
-                    db.add(audit)
-                    
-                elif event_type == "subscription.halted" or event_type == "payment.failed":
-                    sub.status = "past_due"
-                    sub.subscription_status_reason = "payment_failed"
-                    webhook_event.status = "processed"
-                    
-                from datetime import timezone
-                webhook_event.processed_at = datetime.now(timezone.utc)
-                db.commit()
-        except Exception as e:
-            db.rollback()
-            webhook_event.status = "failed"
-            webhook_event.error_message = str(e)
-            db.commit()
-            logger.error(f"Error processing webhook event: {e}")
-
     return {"status": "success"}
 
 @router.get("/subscription/{business_id}")
@@ -136,66 +106,5 @@ def upgrade_subscription(
     current_user = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """
-    Simulates checking out and upgrading the business's subscription.
-    """
-    plan = payload.plan_type.upper().strip()
-    if plan not in ["STARTER", "GROWTH", "ENTERPRISE"]:
-        raise HTTPException(status_code=400, detail="Invalid plan type.")
-        
-    sub = db.query(Subscription).filter(Subscription.business_id == current_user.business_id).first()
-    if not sub:
-        sub = Subscription(
-            business_id=current_user.business_id,
-            plan_type="STARTER",
-            status="active"
-        )
-        db.add(sub)
-        db.commit()
-        db.refresh(sub)
-        
-    old_plan = sub.plan_type
-    
-    # Update subscription to active paid plan
-    sub.plan_type = plan
-    sub.status = "active"
-    sub.subscription_status_reason = "paid"
-
-    
-    from datetime import timezone
-    now = datetime.now(timezone.utc)
-    sub.subscription_start_date = now
-    sub.subscription_end_date = now + timedelta(days=30)
-    
-    # Record subscription history
-    amount = 999.00 if plan == "STARTER" else (2999.00 if plan == "GROWTH" else 0.00)
-    history = SubscriptionHistory(
-        business_id=current_user.business_id,
-        old_plan=old_plan,
-        new_plan=plan,
-        status_change="upgraded",
-        amount=amount,
-        provider="simulated_checkout",
-        timestamp=now
-    )
-    
-    # Record Audit Log
-    audit = AuditLog(
-        business_id=current_user.business_id,
-        action="subscription_upgraded",
-        entity_type="subscription",
-        entity_id=str(sub.id),
-        details={"old_plan": old_plan, "new_plan": plan, "amount": amount}
-    )
-    
-    db.add(history)
-    db.add(audit)
-    db.commit()
-    db.refresh(sub)
-    
-    return {
-        "status": "success",
-        "plan_type": sub.plan_type,
-        "subscription_status": sub.status,
-        "subscription_end_date": sub.subscription_end_date
-    }
+    # No checkout provider has verified a payment for this request.
+    raise HTTPException(status_code=503, detail="Online upgrades are unavailable. Contact support.")

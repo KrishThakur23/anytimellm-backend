@@ -1,5 +1,6 @@
 import logging
 import httpx
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status, Query
 from sqlalchemy.orm import Session
@@ -143,8 +144,9 @@ async def upload_document_file(
         status="processing"
     )
     db.add(db_doc)
+    db.flush()
+    document_id = str(db_doc.id)
     db.commit()
-    db.refresh(db_doc)
     
     try:
         # Read file bytes
@@ -153,7 +155,7 @@ async def upload_document_file(
         # 2. Extract content using registered parsers
         parser = parser_registry.get_parser(ext)
         # Postgres can't store NUL characters, which some PDFs contain.
-        extracted_text = parser.parse(file_bytes, filename).replace("\0", "").strip()
+        extracted_text = (await run_in_threadpool(parser.parse, file_bytes, filename)).replace("\0", "").strip()
         
         can_share = ext in MIME_TYPES
         if extracted_text.startswith("[Error") or (not extracted_text and not can_share):
@@ -183,14 +185,14 @@ async def upload_document_file(
             db_doc.file = DocumentFile(content=file_bytes)
             db_doc.file_size = len(file_bytes)
         db.commit()
-        db.refresh(db_doc)
         
         # 4. Generate Embeddings & index in Pinecone
         if extracted_text:
-            index_document_text(
+            await run_in_threadpool(
+                index_document_text,
                 text=extracted_text,
                 business_id=str(business_id),
-                document_id=str(db_doc.id),
+                document_id=document_id,
                 file_name=filename
             )
         
@@ -202,12 +204,13 @@ async def upload_document_file(
     except HTTPException as he:
         raise he
     except Exception as e:
-        logger.error(f"Failed to ingest file {filename}: {e}")
+        logger.warning("Document import failed (%s)", type(e).__name__)
+        db.rollback()
         db_doc.status = "failed"
         db.commit()
         raise HTTPException(
             status_code=500,
-            detail=f"Failed parsing file: {str(e)}"
+            detail="Document import failed. Check the format and try again."
         )
 
 
@@ -226,7 +229,7 @@ async def crawl_website_url(
     if not biz:
         raise HTTPException(status_code=404, detail="Business not found.")
         
-    if not is_ssrf_safe_url(url):
+    if not await run_in_threadpool(is_ssrf_safe_url, url):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Access denied: URL resolves to a restricted local or private subnet."
@@ -245,20 +248,27 @@ async def crawl_website_url(
         status="processing"
     )
     db.add(db_doc)
+    db.flush()
+    document_id = str(db_doc.id)
     db.commit()
-    db.refresh(db_doc)
     
     try:
         # Fetch page content
         headers = {"User-Agent": "Mozilla/5.0 AnytimeLLM Bot"}
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url, headers=headers, timeout=15.0)
-            response.raise_for_status()
-            
-        # Parse content using registered HTML parser
+        headers["Accept-Encoding"] = "identity"
+        data = bytearray()
+        async with httpx.AsyncClient(trust_env=False, timeout=15.0) as client:
+            async with client.stream("GET", url, headers=headers) as response:
+                response.raise_for_status()
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise ValueError("Unsupported compression")
+                async for chunk in response.aiter_raw():
+                    if len(data) + len(chunk) > 5 * 1024 * 1024:
+                        raise ValueError("Page too large")
+                    data.extend(chunk)
         parser = parser_registry.get_parser("html")
-        extracted_text = parser.parse(response.content, url)
-        
+        extracted_text = await run_in_threadpool(parser.parse, bytes(data), url)
+
         summary = f"Scraped website content from: {url}"
         
         # Update db document
@@ -266,13 +276,13 @@ async def crawl_website_url(
         db_doc.summary = summary
         db_doc.status = "completed"
         db.commit()
-        db.refresh(db_doc)
         
         # Ingest to vector index
-        index_document_text(
+        await run_in_threadpool(
+            index_document_text,
             text=extracted_text,
             business_id=str(business_id),
-            document_id=str(db_doc.id),
+            document_id=document_id,
             file_name=url
         )
         
@@ -282,12 +292,13 @@ async def crawl_website_url(
         return db_doc
         
     except Exception as e:
-        logger.error(f"Failed crawling URL {url}: {e}")
+        logger.warning("Website import failed (%s)", type(e).__name__)
+        db.rollback()
         db_doc.status = "failed"
         db.commit()
         raise HTTPException(
             status_code=500,
-            detail=f"Failed crawling website: {str(e)}"
+            detail="Website import failed. Check the URL and the 5 MiB page limit."
         )
 
 
@@ -295,7 +306,7 @@ async def crawl_website_url(
 def list_business_documents(
     business_id: UUID,
     page: int = Query(1, ge=1),
-    limit: int = Query(10, ge=1),
+    limit: int = Query(10, ge=1, le=100),
     current_user = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):

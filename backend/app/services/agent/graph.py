@@ -284,7 +284,7 @@ def execute_tools_node(state: AgentState) -> Dict[str, Any]:
         arguments = tool_call["args"]
         call_id = tool_call.get("id", "call_default")
         
-        logger.info(f"Invoking tool {tool_name} with arguments: {arguments}")
+        logger.info("Invoking tool %s", tool_name)
         
         # Enforce multi-tenancy by using state variables directly rather than LLM parameters
         if tool_name in business_tools.TOOLS:
