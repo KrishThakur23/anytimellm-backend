@@ -1,0 +1,42 @@
+#!/bin/bash
+# Run from the pinned release checkout after verifying the production backup.
+set -euo pipefail
+umask 077
+cd /home/ubuntu/anytimellm-backend
+[[ $(whoami) == ubuntu && $(git rev-parse HEAD) == "${1:?Pass the reviewed SHA}" ]]
+[[ $(git remote get-url origin) == git@github.com:KrishThakur23/anytimellm-backend.git ]]
+[[ -z $(git status --porcelain) ]] || { echo 'Working tree must be clean'; exit 1; }
+[[ ${2:-} == --backup-verified-rotate-sessions ]] || { echo 'Verify database restore and schedule sign-out first'; exit 1; }
+sudo -v
+[[ $(systemctl show anytimellm -p WorkingDirectory --value) == "$PWD/backend" ]]
+[[ $(systemctl show anytimellm -p User --value) =~ ^(ubuntu|root)?$ ]]
+pm2 describe whatsapp-gateway >/dev/null
+bash ops/check
+backup=$(mktemp -d "$HOME/anytimellm-release.XXXXXXXX")
+echo "Protected pre-release configuration in $backup"
+cp backend/.env "$backup/backend.env"
+cp whatsapp-gateway/.env "$backup/gateway.env"
+chmod 600 backend/.env whatsapp-gateway/.env
+(cd backend && venv/bin/python -m pip install -q -r requirements.txt && venv/bin/python -m pip check)
+(cd whatsapp-gateway && npm ci --omit=dev)
+cd backend
+venv/bin/python - <<'PY'
+import secrets
+from dotenv import set_key
+token = secrets.token_hex(48)
+set_key(".env", "JWT_SECRET_KEY", token, quote_mode="never")
+from app.config import settings
+if settings.JWT_SECRET_KEY != token:
+    raise SystemExit("Check JWT configuration overrides")
+PY
+cd ..
+sudo systemctl restart anytimellm
+curl -fsS --retry 20 --retry-delay 3 --retry-connrefused --max-time 5 http://127.0.0.1:8000/ >/dev/null
+pm2 restart whatsapp-gateway
+curl -fsS --retry 10 --retry-delay 2 --retry-connrefused --max-time 5 http://127.0.0.1:3100/health >/dev/null
+bash ops/check
+pm2 save
+sudo install -m 644 ops/anytimellm-check.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now anytimellm-check.timer
+sudo systemctl start anytimellm-check.service
