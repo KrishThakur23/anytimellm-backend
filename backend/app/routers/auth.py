@@ -12,6 +12,7 @@ from app.database import get_db
 from app.models import Booking, Business, CalendarSettings, Catalog, Order, Conversation, Message, Document
 from app.schemas import BusinessCreate, BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
 from app.services import calendar
+from app.services.leads import record_human_reply
 from app.services.conversations import add_agent_message, notify_order_customer, open_whatsapp_conversation, pause_ai
 from app.services.security import get_current_user, is_token_revoked
 from fastapi.concurrency import run_in_threadpool
@@ -593,6 +594,7 @@ async def send_manual_chat_reply(
 
     # Send first: a reply that didn't go out must not look delivered in the dashboard.
     sent = await send_whatsapp_message(business_id, contact, payload.content)
+    record_human_reply(db, conv)
     pause_ai(conv, "human_takeover")
     return add_agent_message(db, conv, payload.content, sent["id"])
 
@@ -680,6 +682,7 @@ async def initiate_new_chat(
     conv, is_new = open_whatsapp_conversation(db, business_id, sent["contact"], payload.customer_name or "Customer")
     if is_new:
         pause_ai(conv, "human_initiated")
+    record_human_reply(db, conv)
     add_agent_message(db, conv, payload.message, sent["id"])
     
     # Query conversation with loaded relationships

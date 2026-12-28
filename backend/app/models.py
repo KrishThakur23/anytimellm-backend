@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import List, Optional
 from sqlalchemy import String, Text, Numeric, Boolean, ForeignKey, DateTime, JSON, Date, Integer, LargeBinary, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -219,7 +219,10 @@ class Lead(Base):
     customer_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("customers.id", ondelete="CASCADE"), nullable=False, index=True)
     interest: Mapped[str] = mapped_column(Text, nullable=False)
     value: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
-    status: Mapped[str] = mapped_column(String(50), default="new") # 'new' or 'contacted'
+    status: Mapped[str] = mapped_column(String(50), default="new")
+    auto_follow_up: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    follow_up_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Copied from the contact, so that the record stays true when contacts change.
     assigned_name: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     assigned_phone: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)

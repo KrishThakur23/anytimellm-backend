@@ -9,6 +9,8 @@ export const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 /** Keeps one WhatsApp session per business. Run a single copy: two would knock each other offline. */
 export class SessionManager {
   #sessions = new Map()
+  #owners = new Map()
+  #restoring
 
   constructor({ dataDir, backend, logger, openSocket = openWhatsAppSocket }) {
     this.dataDir = dataDir
@@ -18,7 +20,12 @@ export class SessionManager {
   }
 
   /** Reconnects every business that was linked before the last shutdown. */
-  async restore() {
+  restore() {
+    this.#restoring ??= this.#restore()
+    return this.#restoring
+  }
+
+  async #restore() {
     await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 })
     await fs.chmod(this.dataDir, 0o700)
     const saved = (await fs.readdir(this.dataDir))
@@ -40,6 +47,8 @@ export class SessionManager {
   }
 
   async connect(id) {
+    // Reserve saved numbers before accepting any new QR requests.
+    await this.#restoring
     const session = this.#session(id)
     await session.open()
     return session.status()
@@ -77,20 +86,19 @@ export class SessionManager {
         dbPath: path.join(this.dataDir, `${id}.db`),
         openSocket: this.openSocket,
         backend: this.backend,
-        onLinked: (linked) => this.#dropOlderLinks(linked),
+        claim: (phone) => {
+          const owner = this.#owners.get(phone)
+          if (owner && owner !== id) return false
+          this.#owners.set(phone, id)
+          return true
+        },
+        release: (phone) => {
+          if (this.#owners.get(phone) === id) this.#owners.delete(phone)
+        },
         logger: this.logger.child({ business: id })
       })
       this.#sessions.set(id, session)
     }
     return session
-  }
-
-  /** One number serves one workspace. Otherwise two assistants would answer the same customer. */
-  #dropOlderLinks(linked) {
-    for (const other of this.#sessions.values()) {
-      if (other !== linked && other.phone && other.phone === linked.phone) {
-        other.unlink('moved').catch((error) => this.logger.error({ err: error }, 'could not move a number'))
-      }
-    }
   }
 }
