@@ -38,10 +38,11 @@ class Reliability(WhatsAppTest):
             self.assertEqual(self.client.post(path, content=body).status_code, 403)
             headers = {"X-Razorpay-Signature":hmac.new(b"test-only", body, hashlib.sha256).hexdigest()}
             before = self.db.query(BillingWebhookEvent).count()
+            ignored = self.db.query(BillingWebhookEvent).filter_by(status="ignored").count()
             for result in ("success", "duplicate"):
                 self.assertEqual(self.client.post(path, content=body, headers=headers).json()["status"], result)
             self.assertEqual(self.db.query(BillingWebhookEvent).count(), before+1)
-            self.assertEqual(self.db.query(BillingWebhookEvent).filter_by(status="ignored").count(), before+1)
+            self.assertEqual(self.db.query(BillingWebhookEvent).filter_by(status="ignored").count(), ignored+1)
 
     def test_logout_and_stream_isolation(self):
         path = f"/api/businesses/{self.business_id}/chats/stream"

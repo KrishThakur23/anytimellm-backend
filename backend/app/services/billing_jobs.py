@@ -22,7 +22,7 @@ def sweep_expired_subscriptions():
         from app.services.permissions import check_subscription_expiry
         
         # Only past-due subscriptions have a grace period.
-        subs = db.query(Subscription).filter(Subscription.status == "past_due").all()
+        subs = db.query(Subscription).filter((Subscription.status == "past_due") | ((Subscription.status == "active") & (Subscription.subscription_end_date <= func.now()))).all()
         for sub in subs:
             # We rely on the core logic function to enforce the 24h grace period
             check_subscription_expiry(db, sub.business_id)

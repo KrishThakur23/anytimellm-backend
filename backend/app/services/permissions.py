@@ -30,6 +30,14 @@ def check_subscription_expiry(db: Session, business_id: UUID) -> Subscription:
         db.refresh(sub)
         return sub
 
+    if sub.status == "active" and sub.subscription_end_date:
+        end = sub.subscription_end_date
+        if (end if end.tzinfo else end.replace(tzinfo=timezone.utc)) <= now:
+            sub.status = "expired"
+            sub.subscription_status_reason = "term_ended"
+            db.commit()
+            db.refresh(sub)
+
     if sub.status == "past_due" and sub.updated_at:
         # Check if 24-hour grace period has passed
         updated = sub.updated_at
