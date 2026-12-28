@@ -57,13 +57,14 @@ def choose_contact(db: Session, business_id: UUID, value: Optional[float]) -> Op
 def save_lead(db: Session, business_id: UUID, customer_id: UUID, interest: str, value: Optional[float]) -> Lead:
     now = datetime.utcnow()
     # Makes a second message from the same customer wait, so that one lead isn't saved twice.
-    db.execute(
-        update(Customer).where(Customer.id == customer_id).values(business_id=business_id)
-        .execution_options(synchronize_session=False)
-    )
+    customer = db.query(Customer.id).filter(
+        Customer.id == customer_id, Customer.business_id == business_id
+    ).with_for_update().first()
+    if not customer:
+        raise ValueError("Customer does not belong to this workspace.")
     lead = (
         db.query(Lead)
-        .filter(Lead.business_id == business_id, Lead.customer_id == customer_id, Lead.created_at >= now - SAME_LEAD)
+        .filter(Lead.business_id == business_id, Lead.customer_id == customer_id, Lead.status.in_(("new", "contacted")), Lead.created_at >= now - SAME_LEAD)
         .order_by(Lead.created_at.desc())
         .first()
     )
@@ -126,7 +127,7 @@ async def send_alerts(business_id: Optional[UUID] = None):
             # Only one worker wins this update, so nobody is told twice.
             claimed = db.execute(
                 update(Lead)
-                .where(Lead.id == lead_id, Lead.next_alert_at <= now)
+                .where(Lead.id == lead_id, Lead.status.in_(("new", "contacted")), Lead.next_alert_at <= now)
                 .values(next_alert_at=now + CLAIM, alert_attempts=Lead.alert_attempts + 1)
                 .execution_options(synchronize_session=False)
             ).rowcount
@@ -142,6 +143,8 @@ async def send_alerts(business_id: Optional[UUID] = None):
 
 
 async def send_alert(db: Session, lead: Lead):
+    if lead.status in ("won", "lost"):
+        return
     business_id, phone = lead.business_id, lead.assigned_phone
     text = alert_text(lead, db.get(Business, business_id))
     attempt = lead.alert_attempts
@@ -150,7 +153,7 @@ async def send_alert(db: Session, lead: Lead):
         sent = await send_whatsapp_message(business_id, phone, text, verify=True)
     except WhatsAppError as e:
         db.refresh(lead)
-        if lead.assigned_phone == phone: # it may have been passed on to someone else meanwhile
+        if lead.assigned_phone == phone and lead.status not in ("won", "lost"): # it may have been passed on to someone else meanwhile
             lead.alert_error = str(e.detail)[:255]
             can_retry = e.code not in FINAL and attempt <= len(RETRY_AFTER)
             lead.next_alert_at = datetime.utcnow() + RETRY_AFTER[attempt - 1] if can_retry else None

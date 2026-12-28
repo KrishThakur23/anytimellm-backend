@@ -12,7 +12,7 @@ from langchain_core.tools import InjectedToolArg, tool
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal
-from app.models import Booking, Business, CalendarSettings, ClassSession, LeadContact
+from app.models import Booking, Business, CalendarSettings, ClassSession
 from app.services import bookings, calendar
 from app.services.calendar import CalendarError, say_day, say_time
 from app.services.documents import shared_documents
@@ -164,10 +164,8 @@ def save_lead_tool(
     if value is not None and not 0 <= value < 10 ** 10:
         return "Error: value must be a plain amount in rupees."
     with SessionLocal() as db:
-        lead = save_lead(db, UUID(business_id), UUID(customer_id), interest, value)
-        if lead.assigned_name:
-            return f"Saved. {lead.assigned_name} from the team will get the details. Don't promise a time."
-        return "Saved for the team. Say that someone will get back to them, without promising a time."
+        save_lead(db, UUID(business_id), UUID(customer_id), interest, value)
+        return "Enquiry recorded. Do not promise a reply or claim that a notification was delivered."
 
 
 @tool(response_format="content_and_artifact")
@@ -242,13 +240,14 @@ def for_business(db: Session, business: Business) -> Tuple[list, List[str]]:
             notes.append("To book a class that has places left, agree on the class and time, then call book_class_tool.")
         else:
             notes.append("You can't book classes. The customer has to contact the business for that.")
-    if db.query(LeadContact.id).filter(LeadContact.business_id == business.id).first():
-        tools.append(save_lead_tool)
-        notes.append(
-            "Leads: when a customer is seriously interested in buying something expensive, custom-made or that needs a person "
-            "(for example they give a budget or an occasion, or ask to visit or to be called), call save_lead_tool once. If you "
-            "don't know their budget, you may ask for it once, politely. Call it again only if the budget changes."
-        )
+    # Capture enquiries even when a solo owner has no WhatsApp routing rules.
+    tools.append(save_lead_tool)
+    notes.append(
+        "When a customer asks for a callback, quote, visit or custom order, or shares a concrete "
+        "purchase plan, call save_lead_tool once with their interest and any budget they gave. "
+        "Do not log greetings or general price checks. Never invent a budget or promise a callback. "
+        "Update the lead if their budget or requirements change."
+    )
     documents = shared_documents(db, business.id)
     if documents:
         tools.append(send_document_tool)

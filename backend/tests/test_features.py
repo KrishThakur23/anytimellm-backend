@@ -414,6 +414,42 @@ class Leads(FeatureTest):
     def alerts(self):
         return [(m["to"], m["text"]) for m in self.gateway.sent if m["verify"]]
 
+    def test_solo_workspace_captures_without_sending(self):
+        for contact_id in self.contacts.values():
+            self.ok("DELETE", f"/api/leads/contacts/{contact_id}", 204)
+        self.lead(5000)
+        lead, = self.ok("GET", "/api/leads?stage=unassigned")["items"]
+        self.assertIsNone(lead["assigned_name"])
+        self.assertFalse(lead["is_alert_waiting"])
+        self.make_due_nothing()
+
+    def test_pipeline_search_and_follow_up(self):
+        self.lead(5000)
+        path = "/api/leads"
+        item, = self.ok("GET", path)["items"]
+        url = path + "/" + item["id"]
+        self.ok("PATCH", url, json={"status": "contacted", "notes": " Call on Friday ", "follow_up_on": "2026-12-25"})
+        self.lead(12000, contact="919811111228", interest="Earrings")
+        page = self.ok("GET", path + "?sort=value&limit=1")
+        self.assertEqual((page["open_value"], page["items"][0]["value"]), (17000, 12000))
+        due = self.ok("GET", path + "?today=2026-12-25&stage=due")
+        self.assertEqual((due["total"], due["items"][0]["notes"]), (1, "Call on Friday"))
+        self.assertEqual(self.ok("GET", path + "?q=FRIDAY")["total"], 1)
+        self.assertEqual(self.ok("GET", path + "?q=%25")["total"], 0)
+        self.assertEqual(self.ok("GET", path + "?stage=due&today=2026-12-24")["total"], 0)
+        _, other = self.make_business()
+        self.assertEqual(self.client.get(path, headers=other).json()["total"], 0)
+        self.assertEqual(self.client.patch(url, headers=other, json={"status":"lost"}).status_code, 404)
+        won = self.ok("PATCH", url, json={"status": "won"})
+        self.assertIsNone(won["follow_up_on"])
+        self.ok("PATCH", url, 422, json={"follow_up_on": "2027-01-02"})
+        self.ok("PATCH", url, 422, json={"status": None})
+        self.ok("POST", url + "/assign/" + self.contacts["Owner"], 409)
+        self.assertEqual(self.ok("GET", path)["open_value"], 12000)
+        self.lead(9000)
+        self.assertEqual(self.ok("GET", path)["total"], 3)
+        self.assertEqual(self.ok("GET", path + "?stage=won")["items"][0]["value"], 5000)
+
     def test_big_leads_go_to_the_owner_and_small_ones_take_turns(self):
         self.lead(250000)
         (to, text), = self.alerts()
