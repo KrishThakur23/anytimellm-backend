@@ -8,8 +8,9 @@ from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
-from app.models import Customer, Lead, LeadContact, User
-from app.services.leads import assign, send_alerts
+from app.services.calendar import local_now
+from app.models import Business, Customer, Lead, LeadContact, User
+from app.services.leads import assign, send_alerts, set_stage
 from app.services.security import get_current_user
 from app.services.whatsapp import whatsapp_contact
 
@@ -58,6 +59,7 @@ class LeadPage(BaseModel):
     total: int
     counts: dict[str, int]
     open_value: float
+    business_today: date
 
 
 class LeadUpdate(BaseModel):
@@ -92,6 +94,7 @@ def list_leads(
     today: Optional[date] = None,
     user: User = Depends(get_current_user), db: Session = Depends(get_db)
 ):
+    business_today = local_now(db.get(Business, user.business_id)).date()
     leads = db.query(Lead).filter(Lead.business_id == user.business_id)
     term = q.strip().lower()
     if term:
@@ -101,7 +104,7 @@ def list_leads(
         )))
     active = Lead.status.in_(("new", "contacted"))
     filters = {name: Lead.status == name for name in ("new", "contacted", "won", "lost")}
-    filters.update(open=active, due=active & (Lead.follow_up_on <= (today or datetime.utcnow().date())),
+    filters.update(open=active, due=active & (Lead.follow_up_on <= (today or business_today)),
                    unassigned=active & Lead.assigned_phone.is_(None))
     totals = leads.with_entities(
         func.count(), *(func.count(case((condition, 1))) for condition in filters.values()),
@@ -113,13 +116,17 @@ def list_leads(
     if sort == "value":
         leads = leads.order_by(Lead.value.desc().nullslast())
     elif sort == "follow_up":
-        leads = leads.order_by(Lead.follow_up_on.asc().nullslast())
+        leads = leads.order_by(
+            case((active & (Lead.follow_up_on <= (today or business_today)), 0),
+                 ((Lead.status == "new") & Lead.follow_up_on.is_(None), 1), (active, 2), else_=3),
+            Lead.follow_up_on.asc().nullslast(), Lead.value.desc().nullslast()
+        )
     items = (
         leads.options(joinedload(Lead.customer)).order_by(Lead.created_at.desc(), Lead.id.desc())
         .offset((page - 1) * limit).limit(limit).all()
     )
     return {"items": [describe(lead) for lead in items], "total": counts[stage],
-            "counts": counts, "open_value": totals[-1] or 0}
+            "business_today": business_today, "counts": counts, "open_value": totals[-1] or 0}
 
 
 @router.get("/contacts", response_model=List[ContactOut])
@@ -172,10 +179,11 @@ def change_status(
     if not payload.model_fields_set or ("status" in payload.model_fields_set and not payload.status):
         raise HTTPException(422, "Choose a stage or edit the follow-up.")
     if payload.status:
-        lead.status = payload.status
+        set_stage(db, lead, payload.status)
     if "notes" in payload.model_fields_set:
         lead.notes = (payload.notes or "").strip() or None
     if "follow_up_on" in payload.model_fields_set:
+        lead.auto_follow_up = False
         lead.follow_up_on = payload.follow_up_on
     if lead.status in ("won", "lost"):
         if payload.follow_up_on:

@@ -20,7 +20,7 @@ from app.services.conversations import (
     add_agent_message, find_whatsapp_conversation, open_whatsapp_conversation, pause_ai, resume_ai
 )
 from app.services.documents import MARKER, MIME_TYPES, sent_documents
-from app.services.leads import is_lead_contact, send_alerts
+from app.services.leads import is_lead_contact, record_human_reply, send_alerts
 from app.services.permissions import check_can_use_bot, check_conversation_limit
 from app.services.pubsub import chat_pubsub
 from app.services.whatsapp import WhatsAppError, send_whatsapp_document, send_whatsapp_message
@@ -124,6 +124,7 @@ def record_phone_reply(db: Session, event: WhatsAppEvent):
         and (conversation.ai_paused_at is None or sent_at > to_utc(conversation.ai_paused_at))
     ):
         pause_ai(conversation, "phone_reply", sent_at)
+    record_human_reply(db, conversation, sent_at)
     save_event(db, conversation, event, sender="agent")
 
 

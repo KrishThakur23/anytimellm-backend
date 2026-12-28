@@ -423,6 +423,49 @@ class Leads(FeatureTest):
         self.assertFalse(lead["is_alert_waiting"])
         self.make_due_nothing()
 
+    def test_follow_up_after_phone_reply(self):
+        self.lead(1000)
+        def first():
+            return self.ok("GET", "/api/leads")["items"][0]
+        today = date.fromisoformat(self.ok("GET", "/api/leads")["business_today"])
+        self.assertEqual(first()["follow_up_on"], today.isoformat())
+        self.event("Old", direction="outgoing", ago=3600)
+        self.assertEqual(first()["status"], "new")
+        self.event("Thanks", direction="outgoing")
+        self.assertEqual(first()["status"], "contacted")
+        self.assertEqual(first()["follow_up_on"], (today + timedelta(days=2)).isoformat())
+        url = "/api/leads/" + first()["id"]
+        self.ok("PATCH", url, json={"status": "won"})
+        self.event("Thanks again", direction="outgoing")
+        self.assertEqual(first()["status"], "won")
+        self.assertIsNone(first()["follow_up_on"])
+
+    def test_priority_and_failed_reply(self):
+        self.lead(1000)
+        first = self.ok("GET", "/api/leads")["items"][0]
+        self.gateway.failure = (409, "Offline")
+        self.ok("POST", f"/api/businesses/{self.business_id}/chats/{self.chat().id}/messages",
+                409, json={"content": "Hello"})
+        self.gateway.failure = None
+        self.assertEqual(self.ok("GET", "/api/leads")["items"][0]["status"], "new")
+        self.lead(2000, contact="919811111228", interest="Earrings")
+        path = "/api/leads?stage=open&sort=follow_up"
+        self.assertEqual(self.ok("GET", path)["items"][0]["value"], 2000)
+        self.ok("PATCH", "/api/leads/" + first["id"], json={"follow_up_on":"2000-01-01"})
+        self.assertEqual(self.ok("GET", path)["items"][0]["value"], 1000)
+
+    def test_manual_dates_survive_contact(self):
+        self.lead(1000)
+        url = "/api/leads/" + self.ok("GET", "/api/leads")["items"][0]["id"]
+        self.ok("PATCH", url, json={"follow_up_on": "2030-03-10"})
+        self.ok("POST", f"/api/businesses/{self.business_id}/chats/{self.chat().id}/messages",
+                json={"content": "Hello"})
+        updated = self.ok("GET", "/api/leads")["items"][0]
+        self.assertEqual((updated["status"], updated["follow_up_on"]), ("contacted", "2030-03-10"))
+        self.ok("PATCH", url, json={"status":"new", "follow_up_on":None})
+        self.event("Next", direction="outgoing")
+        self.assertIsNone(self.ok("GET", "/api/leads")["items"][0]["follow_up_on"])
+
     def test_pipeline_search_and_follow_up(self):
         self.lead(5000)
         path = "/api/leads"
@@ -432,11 +475,11 @@ class Leads(FeatureTest):
         self.lead(12000, contact="919811111228", interest="Earrings")
         page = self.ok("GET", path + "?sort=value&limit=1")
         self.assertEqual((page["open_value"], page["items"][0]["value"]), (17000, 12000))
-        due = self.ok("GET", path + "?today=2026-12-25&stage=due")
+        due = self.ok("GET", path + "?q=friday&today=2026-12-25&stage=due")
         self.assertEqual((due["total"], due["items"][0]["notes"]), (1, "Call on Friday"))
         self.assertEqual(self.ok("GET", path + "?q=FRIDAY")["total"], 1)
         self.assertEqual(self.ok("GET", path + "?q=%25")["total"], 0)
-        self.assertEqual(self.ok("GET", path + "?stage=due&today=2026-12-24")["total"], 0)
+        self.assertEqual(self.ok("GET", path + "?q=friday&stage=due&today=2026-12-24")["total"], 0)
         _, other = self.make_business()
         self.assertEqual(self.client.get(path, headers=other).json()["total"], 0)
         self.assertEqual(self.client.patch(url, headers=other, json={"status":"lost"}).status_code, 404)

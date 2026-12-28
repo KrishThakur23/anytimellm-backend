@@ -220,6 +220,7 @@ class Lead(Base):
     interest: Mapped[str] = mapped_column(Text, nullable=False)
     value: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
     status: Mapped[str] = mapped_column(String(50), default="new")
+    auto_follow_up: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     follow_up_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     # Copied from the contact, so that the record stays true when contacts change.

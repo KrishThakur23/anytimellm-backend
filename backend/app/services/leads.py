@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 
+from app.services.calendar import local_now
 from app.database import SessionLocal
 from app.models import Business, Conversation, Customer, Lead, LeadContact
 from app.services.whatsapp import WhatsAppError, send_whatsapp_message, whatsapp_contact
@@ -54,6 +55,33 @@ def choose_contact(db: Session, business_id: UUID, value: Optional[float]) -> Op
     )
 
 
+def set_stage(db: Session, lead: Lead, stage: str):
+    if stage == lead.status:
+        return
+    previous = lead.status
+    lead.status = stage
+    if stage in ("won", "lost"):
+        lead.follow_up_on = lead.next_alert_at = None
+        lead.auto_follow_up = False
+    elif lead.auto_follow_up or previous in ("won", "lost"):
+        today = local_now(db.get(Business, lead.business_id)).date()
+        lead.follow_up_on = today + timedelta(days=2 if stage == "contacted" else 0)
+        lead.auto_follow_up = True
+
+
+def record_human_reply(db: Session, conversation: Conversation, sent_at=None):
+    """Update only the latest enquiry, in the same transaction as the human message."""
+    lead = db.query(Lead).filter(
+        Lead.business_id == conversation.business_id, Lead.customer_id == conversation.customer_id
+    ).order_by(Lead.created_at.desc(), Lead.id.desc()).with_for_update().first()
+    if not lead or lead.status != "new":
+        return
+    # Phone events use whole seconds and may arrive out of order after a reconnect.
+    if sent_at and sent_at < lead.created_at.replace(tzinfo=None, microsecond=0):
+        return
+    set_stage(db, lead, "contacted")
+
+
 def save_lead(db: Session, business_id: UUID, customer_id: UUID, interest: str, value: Optional[float]) -> Lead:
     now = datetime.utcnow()
     # Makes a second message from the same customer wait, so that one lead isn't saved twice.
@@ -70,7 +98,8 @@ def save_lead(db: Session, business_id: UUID, customer_id: UUID, interest: str, 
     )
     is_new = lead is None
     if is_new:
-        lead = Lead(business_id=business_id, customer_id=customer_id, status="new", created_at=now)
+        lead = Lead(business_id=business_id, customer_id=customer_id, status="new", created_at=now,
+                    auto_follow_up=True, follow_up_on=local_now(db.get(Business, business_id)).date())
         db.add(lead)
     lead.interest = interest.strip()[:1000]
     previous, lead.value = lead.value, value if value is not None else lead.value
