@@ -4,7 +4,8 @@ set -euo pipefail
 umask 077
 cd /home/ubuntu/anytimellm-backend
 [[ $(whoami) == ubuntu && $(git rev-parse HEAD) == "${1:?Pass the reviewed SHA}" ]]
-[[ $(git remote get-url origin) == git@github.com:KrishThakur23/anytimellm-backend.git ]]
+remote=$(git remote get-url origin)
+[[ ${remote%.git} == git@github.com:KrishThakur23/anytimellm-backend ]]
 [[ -z $(git status --porcelain) ]] || { echo 'Working tree must be clean'; exit 1; }
 [[ ${2:-} == --backup-verified-rotate-sessions ]] || { echo 'Verify database restore and schedule sign-out first'; exit 1; }
 sudo -v
