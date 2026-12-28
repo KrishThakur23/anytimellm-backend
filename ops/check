@@ -1,0 +1,20 @@
+#!/bin/bash
+set -eu
+cd /home/ubuntu/anytimellm-backend/backend
+curl -fsS --max-time 5 http://127.0.0.1:8000/ >/dev/null
+curl -fsS --max-time 5 http://127.0.0.1:3100/health | grep -q '"ok":true'
+timeout 12 venv/bin/python - <<'PY'
+from app.database import engine
+from dotenv import dotenv_values
+from app.config import settings
+import sys
+try:
+    with engine.connect() as conn:
+        conn.exec_driver_sql("SELECT 1")
+except Exception:
+    sys.exit("Database unavailable")
+token = settings.WHATSAPP_GATEWAY_TOKEN
+if not token or token != dotenv_values("../whatsapp-gateway/.env").get("WHATSAPP_GATEWAY_TOKEN"):
+    sys.exit("Gateway configuration mismatch")
+PY
+df -P . | awk 'NR==2 && $5+0 >= 90 { print "Disk usage >= 90%"; exit 1 }'

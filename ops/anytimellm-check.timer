@@ -1,0 +1,9 @@
+[Unit]
+Description=Run AnytimeLLM checks every minute
+
+[Timer]
+OnBootSec=90
+OnUnitActiveSec=60
+AccuracySec=5
+[Install]
+WantedBy=timers.target

@@ -38,3 +38,17 @@ The final run passed 75 backend tests on each of SQLite and PostgreSQL 16, three
 The smaller fixture ran alongside the regression suite. An earlier overlapping build/test run reached 1.23 s p95. These short local runs do not predict production capacity. No load was directed at customer infrastructure.
 
 All 12 distinct same-site page paths linked from the homepage returned HTTP 200 on public GETs. Locally, the built homepage, pricing, security, login, registration and documentation pages returned 200 with one main heading and the new response headers. A local Chromium check covered draft isolation, older messages, return to latest and delayed QR linking with simulated requests.
+
+## EC2 checks
+
+After deploying the backend as ubuntu in ~/anytimellm-backend, run from the repository root
+
+```bash
+bash ops/check &&
+sudo install -m 644 ops/anytimellm-check.{service,timer} /etc/systemd/system/ &&
+sudo systemctl daemon-reload &&
+sudo systemctl enable --now anytimellm-check.timer
+sudo journalctl -u anytimellm-check.service -n 20
+```
+
+These checks record local failures in journald. Configure external uptime checks and alarm delivery separately. The timer cannot report a stopped host. Disable with `sudo systemctl disable --now anytimellm-check.timer`.

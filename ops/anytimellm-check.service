@@ -1,0 +1,10 @@
+[Unit]
+Description=Check AnytimeLLM API, database, gateway and disk
+After=network-online.target
+
+[Service]
+User=ubuntu
+Type=oneshot
+ExecStart=/bin/bash /home/ubuntu/anytimellm-backend/ops/check
+TimeoutStartSec=30
+NoNewPrivileges=yes
