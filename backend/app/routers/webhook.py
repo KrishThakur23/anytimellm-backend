@@ -13,6 +13,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.services import meta_cloud
+from app.models import MetaConnection
 from app.database import get_db
 from app.models import Business, Conversation, Document, Message
 from app.services.agent import agent_graph
@@ -69,6 +71,16 @@ class WhatsAppEvent(BaseModel):
 @router.post("/events")
 async def receive_whatsapp_event(event: WhatsAppEvent, background: BackgroundTasks, db: Session = Depends(get_db)):
     """Handles one WhatsApp message. The gateway retries server errors, so only fail before the message is saved."""
+    if db.get(MetaConnection, event.business_id):
+        raise HTTPException(409, "This workspace is connected through Meta.")
+    ctx = meta_cloud.source.set("qr")
+    try:
+        return await process_event(event, background, db)
+    finally:
+        meta_cloud.source.reset(ctx)
+
+
+async def process_event(event: WhatsAppEvent, background: BackgroundTasks, db: Session):
     if not db.get(Business, event.business_id):
         raise HTTPException(status_code=404, detail="Business not found.")
     if db.query(Message.id).filter(Message.external_message_id == external_id(event)).first():

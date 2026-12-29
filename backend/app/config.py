@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = Field(default="anytimellm_secret_key_change_me_in_production")
     JWT_ALGORITHM: str = Field(default="HS256")
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = Field(default=1440)
+    META_COEXISTENCE_ENABLED: bool = False
+    META_APP_ID: str = ""
+    META_APP_SECRET: str = ""
+    META_CONFIG_ID: str = ""
+    META_WEBHOOK_VERIFY_TOKEN: str = ""
+    META_TOKEN_KEY: str = ""
+    META_GRAPH_VERSION: str = "v27.0"
+    META_SIGNUP_VERSION: str = "v4"
     RAZORPAY_WEBHOOK_SECRET: str = ""
     GOOGLE_CLIENT_ID: str = Field(default="")
 

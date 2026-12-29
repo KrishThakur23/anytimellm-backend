@@ -1,0 +1,145 @@
+"""Cloud API transport. Never put access tokens or signup codes in request URLs."""
+import re
+from contextvars import ContextVar
+from uuid import UUID
+
+import httpx
+from cryptography.fernet import Fernet, InvalidToken
+from fastapi import HTTPException
+
+from app.config import settings
+from app.database import SessionLocal
+from app.models import MetaConnection
+
+# Keep a reply from crossing to a replacement connection during a long AI call.
+source = ContextVar("whatsapp_source", default=None)
+
+
+def cipher():
+    try:
+        return Fernet(settings.META_TOKEN_KEY.encode())
+    except (ValueError, TypeError):
+        raise HTTPException(503, "Meta token encryption is unavailable.") from None
+
+
+def ready():
+    if not settings.META_COEXISTENCE_ENABLED:
+        return False
+    try:
+        cipher()
+    except HTTPException:
+        return False
+    return (settings.META_APP_ID.isdigit()
+            and settings.META_CONFIG_ID.isdigit() and bool(settings.META_APP_SECRET)
+            and bool(settings.META_WEBHOOK_VERIFY_TOKEN) and bool(settings.META_TOKEN_KEY)
+            and settings.META_SIGNUP_VERSION in ("v4", "v5")
+            and bool(re.fullmatch(r"v[0-9]+\.0", settings.META_GRAPH_VERSION)))
+
+
+class GraphError(HTTPException):
+    def __init__(self, code):
+        self.code = str(code) if str(code).isdigit() else "unconfirmed"
+        hint = {
+            "190": "Reconnect with Meta to renew access.",
+            "100": "Check the selected account and number permissions.",
+            "10": "Review your WhatsApp permissions in Meta.",
+            "131047": "The 24-hour reply window has closed. An approved template is required.",
+            "131031": "Check account restrictions in WhatsApp Manager.",
+            "131042": "Check billing in WhatsApp Manager.",
+        }.get(self.code, "Check WhatsApp Manager before retrying.")
+        super().__init__(502, f"Meta request failed ({self.code}). {hint}")
+
+
+async def graph(method, path, token=None, **kwargs):
+    headers = {"Authorization": "Bearer " + token} if token else {}
+    try:
+        async with httpx.AsyncClient(timeout=25, trust_env=False) as client:
+            r = await client.request(method, f"https://graph.facebook.com/{settings.META_GRAPH_VERSION}/{path}",
+                                     headers=headers, **kwargs)
+            data = r.json()
+    except (httpx.HTTPError, ValueError):
+        raise GraphError(None) from None
+    if not isinstance(data, dict):
+        raise GraphError(None)
+    if not r.is_success or "error" in data:
+        raise GraphError((data.get("error") or {}).get("code"))
+    return data
+
+
+async def identify(code, account, phone_id):
+    auth = await graph("POST", "oauth/access_token", data={
+        "client_id": settings.META_APP_ID, "client_secret": settings.META_APP_SECRET, "code": code
+    })
+    token = auth.get("access_token")
+    if not token:
+        raise GraphError(None)
+    # Never accept workspace ownership or a display number asserted by the browser.
+    params = {"fields": "id,display_phone_number,verified_name,is_on_biz_app,platform_type", "limit": 100}
+    for _ in range(10):
+        result = await graph("GET", f"{account}/phone_numbers", token, params=params)
+        for item in result.get("data", []):
+            if item.get("id") != phone_id:
+                continue
+            if item.get("is_on_biz_app") is not True or item.get("platform_type") != "CLOUD_API":
+                raise HTTPException(409, "Select an existing WhatsApp Business app number with Coexistence enabled.")
+            number = re.sub(r"[^0-9]", "", item.get("display_phone_number") or "")
+            if not re.fullmatch(r"[1-9][0-9]{6,14}", number):
+                raise GraphError(None)
+            return token, number, item.get("verified_name")
+        paging = result.get("paging", {})
+        if not paging.get("next") or not paging.get("cursors", {}).get("after"):
+            break
+        params["after"] = paging["cursors"]["after"]
+    raise HTTPException(403, "Meta did not confirm this phone number for the selected account.")
+
+
+def connection(business_id: UUID):
+    with SessionLocal() as db:
+        return db.get(MetaConnection, business_id)
+
+
+def record_error(generation, code):
+    with SessionLocal() as db:
+        db.query(MetaConnection).filter_by(generation=generation).update({"error_code": code})
+        db.commit()
+
+
+async def send(link, to, text=None, document=None):
+    if not ready() or not link.active:
+        raise GraphError(None)
+    if not re.fullmatch(r"[1-9][0-9]{6,14}", to):
+        raise GraphError(100)
+    try:
+        token = cipher().decrypt(link.encrypted_token.encode()).decode()
+    except (InvalidToken, HTTPException):
+        raise GraphError(190) from None
+    body = {"messaging_product": "whatsapp", "to": to}
+    try:
+        if document:
+            name, mime, content = document
+            media = await graph("POST", f"{link.phone_id}/media", token,
+                                data={"messaging_product": "whatsapp", "type": mime},
+                                files={"file": (name, content, mime)})
+            if not media.get("id"):
+                raise GraphError(None)
+            body.update(type="document", document={"id": media["id"], "filename": name})
+        else:
+            body.update(type="text", text={"body": text})
+        result = await graph("POST", f"{link.phone_id}/messages", token, json=body)
+        sent = (result.get("messages") or [{}])[0].get("id")
+        if not sent:
+            raise GraphError(None)
+    except GraphError as error:
+        record_error(link.generation, error.code)
+        raise
+    if link.error_code:
+        record_error(link.generation, None)
+    return {"id": sent, "contact": to}
+
+
+def status(link):
+    code = link.error_code
+    active = link.active and ready() and code not in ("190", "131031")
+    return {"provider": "meta", "phone": link.phone, "name": link.name, "qr": None, "reason": None,
+            "status": "linked" if active else "stopped",
+            "diagnostic": GraphError(code).detail if code else None}

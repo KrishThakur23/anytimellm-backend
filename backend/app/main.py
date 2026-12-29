@@ -10,7 +10,7 @@ from slowapi.middleware import SlowAPIMiddleware
 
 from app.config import settings
 from app.database import engine, Base
-from app.routers import auth, ingest, chat, webhook, users, integrations, onboarding, billing, calendar, leads
+from app.routers import meta, auth, ingest, chat, webhook, users, integrations, onboarding, billing, calendar, leads
 
 # Setup logger
 logging.basicConfig(
@@ -20,6 +20,17 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 logging.getLogger("httpx").setLevel(logging.WARNING)
+
+
+class HideVerificationToken(logging.Filter):
+    def filter(self, record):
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5 and str(args[2]).startswith("/api/webhooks/meta?"):
+            record.args = (*args[:2], "/api/webhooks/meta", *args[3:])
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(HideVerificationToken())
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -37,7 +48,12 @@ async def lifespan(app: FastAPI):
     # Initialize DB tables on startup (in production, use Alembic migrations, but for developer-first build we create all tables automatically)
     try:
         logger.info("Initializing relational database tables...")
-        Base.metadata.create_all(bind=engine)
+        with engine.begin() as conn:
+            Base.metadata.create_all(bind=conn)
+            if engine.dialect.name == "postgresql":
+                # Supabase exposes public tables through its Data API. Only the owner needs access.
+                for table in ("meta_connections", "meta_inbox"):
+                    conn.exec_driver_sql(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
         logger.info("Database tables initialized successfully.")
         
         # Safe migration: add column is_ai_paused if it does not exist and create indexes
@@ -122,6 +138,9 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(generate_daily_usage_snapshots, 'cron', hour=0, minute=5)
     scheduler.add_job(sync_all, 'interval', minutes=15)
     scheduler.add_job(send_alerts, 'interval', minutes=1)
+    if settings.META_COEXISTENCE_ENABLED:
+        scheduler.add_job(meta.drain, "interval", seconds=10, args=[True])
+        scheduler.add_job(meta.drain, "interval", seconds=10)
     scheduler.start()
     logger.info("Background jobs started successfully.")
     try:
@@ -163,7 +182,7 @@ async def security_and_logging_middleware(request: Request, call_next):
     # Enforce global payload size limit via header
     content_length = request.headers.get('content-length')
     max_bytes = MAX_BODY_SIZE
-    if path.startswith(("/api/auth/", "/api/chat/", "/api/billing/")):
+    if path.startswith(("/api/webhooks/meta", "/api/integrations/whatsapp/meta", "/api/auth/", "/api/chat/", "/api/billing/")):
         max_bytes = 1024 * 1024
     if content_length and (not content_length.isascii() or not content_length.isdigit() or len(content_length) > 12):
         return JSONResponse(status_code=400, content={"detail": "Invalid content length."})
@@ -210,6 +229,7 @@ app.include_router(auth.router)
 app.include_router(ingest.router)
 app.include_router(chat.router)
 app.include_router(webhook.router)
+app.include_router(meta.router)
 app.include_router(integrations.router)
 app.include_router(onboarding.router)
 app.include_router(billing.router)

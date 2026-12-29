@@ -9,6 +9,7 @@ import httpx
 from fastapi import HTTPException
 
 from app.config import settings
+from app.services import meta_cloud
 
 logger = logging.getLogger(__name__)
 
@@ -44,16 +45,34 @@ async def unlink(business_id: UUID) -> dict:
     return await _call("DELETE", business_id)
 
 
+async def _cloud_send(business_id, to, **kwargs):
+    link = meta_cloud.connection(business_id)
+    origin = meta_cloud.source.get()
+    if origin is not None and origin != (link.generation if link else "qr"):
+        raise WhatsAppError(409, "The WhatsApp connection changed.", "unconfirmed")
+    if link:
+        try:
+            return await meta_cloud.send(link, to, **kwargs)
+        except meta_cloud.GraphError as error:
+            raise WhatsAppError(502, error.detail, "unconfirmed") from None
+
+
 async def send_whatsapp_message(business_id: UUID, to: str, text: str, verify: bool = False) -> dict:
     """
     Sends `text` and returns {"id", "contact"} once WhatsApp has accepted it. Raises WhatsAppError otherwise.
     Set `verify` for numbers a person typed, to check that they are on WhatsApp first.
     """
+    cloud = await _cloud_send(business_id, to, text=text)
+    if cloud:
+        return cloud
     return await _call("POST", business_id, "/messages", json={"to": to, "text": text, "verify": verify})
 
 
 async def send_whatsapp_document(business_id: UUID, to: str, name: str, mime_type: str, content: bytes) -> dict:
     """Like send_whatsapp_message, for a file. The details go in headers because addresses end up in logs."""
+    cloud = await _cloud_send(business_id, to, document=(name, mime_type, content))
+    if cloud:
+        return cloud
     return await _call(
         "POST", business_id, "/documents",
         content=content, headers={"Content-Type": mime_type, "X-To": to, "X-File-Name": quote(name)},

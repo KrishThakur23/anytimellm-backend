@@ -346,3 +346,28 @@ class RevokedToken(Base):
 
     jti: Mapped[str] = mapped_column(String(64), primary_key=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class MetaConnection(Base):
+    __tablename__ = "meta_connections"
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), primary_key=True)
+    waba: Mapped[str] = mapped_column(String(32), unique=True)
+    phone_id: Mapped[str] = mapped_column(String(32), unique=True)
+    phone: Mapped[str] = mapped_column(String(16), unique=True)
+    name: Mapped[Optional[str]] = mapped_column(String(255))
+    encrypted_token: Mapped[str] = mapped_column(Text)
+    busy_until: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    active: Mapped[bool] = mapped_column(Boolean, default=False)
+    error_code: Mapped[Optional[str]] = mapped_column(String(32))
+    generation: Mapped[uuid.UUID] = mapped_column(default=uuid.uuid4, unique=True)
+
+
+class MetaInbox(Base):
+    __tablename__ = "meta_inbox"
+    id: Mapped[str] = mapped_column(String(255), primary_key=True)
+    outgoing: Mapped[bool] = mapped_column(Boolean)
+    generation: Mapped[uuid.UUID] = mapped_column(ForeignKey("meta_connections.generation", ondelete="CASCADE"), index=True)
+    payload: Mapped[dict] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
+    available_at: Mapped[datetime] = mapped_column(default=datetime.utcnow, index=True)
+    attempts: Mapped[int] = mapped_column(default=0)

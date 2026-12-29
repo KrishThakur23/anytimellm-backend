@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises'
+import { writeFileSync, renameSync } from 'node:fs'
 import path from 'node:path'
 import { GatewayError } from './errors.js'
 import { Session } from './session.js'
@@ -10,6 +11,7 @@ export const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 export class SessionManager {
   #sessions = new Map()
   #owners = new Map()
+  #cloud = new Map()
   #restoring
 
   constructor({ dataDir, backend, logger, openSocket = openWhatsAppSocket }) {
@@ -28,6 +30,11 @@ export class SessionManager {
   async #restore() {
     await fs.mkdir(this.dataDir, { recursive: true, mode: 0o700 })
     await fs.chmod(this.dataDir, 0o700)
+    const entries = await fs.readFile(path.join(this.dataDir, 'cloud.json'), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error
+      return '[]'
+    })
+    this.#cloud = new Map(JSON.parse(entries))
     const saved = (await fs.readdir(this.dataDir))
       .filter((file) => file.endsWith('.db') && UUID.test(path.parse(file).name))
       .map((file) => path.parse(file).name)
@@ -46,9 +53,36 @@ export class SessionManager {
     return session ? session.status() : { status: 'unlinked', reason: null, qr: null, phone: null, name: null }
   }
 
+  // Persist reservations across restarts. Only the single gateway writes this file.
+  async reserveCloud(id, phone, remove = false) {
+    await this.#restoring
+    if (!UUID.test(id) || typeof phone !== 'string' || !/^[1-9][0-9]{6,14}$/.test(phone)) {
+      throw new GatewayError(400, 'bad_number', 'Invalid account or number.')
+    }
+    const existing = this.#cloud.get(id)
+    if (existing && existing !== phone) throw new GatewayError(409, 'conflict', 'Another number is reserved.')
+    const next = new Map(this.#cloud)
+    if (remove) {
+      next.delete(id)
+    } else {
+      const session = this.#sessions.get(id)
+      if ((session && session.state !== 'unlinked') || this.#owners.has(phone) ||
+          (!existing && [...next.values()].includes(phone))) {
+        throw new GatewayError(409, 'already_linked', 'Unlink the existing WhatsApp connection first.')
+      }
+      next.set(id, phone)
+    }
+    const file = path.join(this.dataDir, 'cloud.json')
+    writeFileSync(file + '.tmp', JSON.stringify([...next]), { mode: 0o600 })
+    renameSync(file + '.tmp', file)
+    this.#cloud = next
+    return { ok: true }
+  }
+
   async connect(id) {
     // Reserve saved numbers before accepting any new QR requests.
     await this.#restoring
+    if (this.#cloud.has(id)) throw new GatewayError(409, 'conflict', 'Disconnect Meta first.')
     const session = this.#session(id)
     await session.open()
     return session.status()
@@ -87,6 +121,7 @@ export class SessionManager {
         openSocket: this.openSocket,
         backend: this.backend,
         claim: (phone) => {
+          if (this.#cloud.has(id) || [...this.#cloud.values()].includes(phone)) return false
           const owner = this.#owners.get(phone)
           if (owner && owner !== id) return false
           this.#owners.set(phone, id)

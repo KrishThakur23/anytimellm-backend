@@ -5,7 +5,7 @@ import { GatewayError } from './errors.js'
 const MAX_JSON_BYTES = 256 * 1024
 // The backend accepts uploads of up to 25 MB.
 const MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
-const SESSION_PATH = /^\/sessions\/([0-9a-f-]{36})(?:\/(connect|messages|documents))?$/
+const SESSION_PATH = /^\/sessions\/([0-9a-f-]{36})(?:\/(connect|messages|documents|cloud))?$/
 
 const digest = (value) => createHash('sha256').update(value).digest()
 
@@ -62,6 +62,9 @@ export function createServer({ manager, token, logger }) {
         return manager.status(id)
       case 'DELETE':
         return manager.unlink(id)
+      case 'PUT cloud':
+      case 'DELETE cloud':
+        return manager.reserveCloud(id, (await readJson(req)).phone, req.method === 'DELETE')
       case 'POST connect':
         return manager.connect(id)
       case 'POST messages': {

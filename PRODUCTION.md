@@ -10,3 +10,7 @@ For a single EC2 host running both processes directly, use HOST=127.0.0.1 in the
 4. Start the API with one worker and one replica because each process runs scheduled jobs. Check startup logs for successful database initialization and scheduler startup. Verify GET / returns 200.
 5. Set NEXT_PUBLIC_BACKEND_URL to the public HTTPS API origin before building the frontend. Deploy the build and check login from the production domain.
 6. Link a test WhatsApp account by QR. Verify an inbound message receives one reply, a manual reply pauses automation, and the link survives a gateway restart. Existing Meta credentials do not transfer the login. Retain old deployment settings for rollback until the switch is verified.
+
+## Optional WhatsApp Business app Coexistence
+
+Use [the Meta rollout guide](META_COEXISTENCE.md) to enable Embedded Signup alongside QR. Deploy the new gateway before enabling signup.

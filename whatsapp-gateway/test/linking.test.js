@@ -188,3 +188,23 @@ test('failed logout of a rejected device never releases the original account', a
   assert.equal((await manager.status(B)).reason, 'already_linked')
   assert.equal((await manager.status(A)).status, 'linked')
 })
+
+test('cloud reservations prevent QR takeovers across workspaces and restarts', async t => {
+  const {manager, sockets, dataDir} = await makeManager(t)
+  const phone = '919800000001'
+  await manager.reserveCloud(A, phone)
+  await assert.rejects(manager.connect(A), /Disconnect Meta/)
+  await assert.rejects(manager.reserveCloud(B, phone), /Unlink/)
+  await manager.connect(B)
+  sockets[B].link(phone)
+  assert.equal((await manager.status(B)).reason, 'already_linked')
+  await manager.close()
+  const other = await makeManager(t)
+  other.manager.dataDir = dataDir
+  await other.manager.restore()
+  await assert.rejects(other.manager.connect(A), /Disconnect Meta/)
+  await other.manager.reserveCloud(A, phone, true)
+  await other.manager.connect(B)
+  other.sockets[B].link(phone)
+  await assert.rejects(other.manager.reserveCloud(A, phone), /Unlink/)
+})

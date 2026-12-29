@@ -182,9 +182,12 @@ class Linking(WhatsAppTest):
         self.assertEqual(response.status_code, 503)
         self.assertIn("offline", response.json()["detail"])
 
-    def test_nothing_from_facebook_is_left(self):
+    def test_only_supported_meta_routes_remain(self):
         paths = app.openapi()["paths"]
-        self.assertEqual([p for p in paths if "meta" in p or "instagram" in p or p.endswith("/incoming")], [])
+        self.assertEqual({p for p in paths if "meta" in p}, {
+            "/api/webhooks/meta", self.PATH + "/meta", self.PATH + "/meta/config"
+        })
+        self.assertEqual([p for p in paths if "instagram" in p or p.endswith("/incoming")], [])
 
 
 class OutgoingMessages(WhatsAppTest):

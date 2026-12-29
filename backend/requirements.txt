@@ -32,3 +32,5 @@ apscheduler>=3.10.4
 icalendar>=7.0,<8
 recurring-ical-events>=3.8,<4
 tzdata
+
+cryptography>=42
