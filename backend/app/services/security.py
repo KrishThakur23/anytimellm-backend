@@ -47,14 +47,36 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
     return encoded_jwt
 
-def create_refresh_token(data: dict) -> str:
-    """Generate a long-lived JWT refresh token."""
-    to_encode = data.copy()
-    # Refresh tokens last longer (e.g., 7 days)
-    expire = datetime.now(timezone.utc) + timedelta(days=7)
-    to_encode.update({"exp": expire, "jti": str(uuid.uuid4()), "type": "refresh"})
-    encoded_jwt = jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
-    return encoded_jwt
+def issue_session(data: dict):
+    """Use the refresh token ID to revoke all access tokens from one login."""
+    sid = str(uuid.uuid4())
+    end = int((datetime.now(timezone.utc) + timedelta(days=7)).timestamp())
+    refresh = jwt.encode(dict(data, jti=sid, exp=end, type="refresh"),
+                         settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
+    return session_access(data, sid, end), refresh
+
+
+def session_access(data, sid, end):
+    remaining = datetime.fromtimestamp(end, timezone.utc) - datetime.now(timezone.utc)
+    if remaining.total_seconds() <= 0:
+        raise HTTPException(401, "Session expired.")
+    ttl = min(remaining, timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES))
+    return create_access_token(dict(data, sid=sid, session_exp=end), ttl)
+
+
+def session_user(db, claims):
+    """Recheck membership and both revocation scopes in one query."""
+    ids = [claims["jti"]]
+    if "sid" in claims:
+        ids.append(claims["sid"])
+    if not all(isinstance(key, str) and 0 < len(key) <= 64 for key in ids):
+        return None
+    return db.query(User).filter(
+        User.id == UUID(str(claims["user_id"])),
+        User.business_id == UUID(str(claims["business_id"])),
+        ~db.query(RevokedToken).filter(RevokedToken.jti.in_(ids)).exists(),
+    ).first()
+
 
 def get_current_user(
     request: Request,
@@ -69,25 +91,14 @@ def get_current_user(
         headers={"WWW-Authenticate": "Bearer"},
     )
     try:
-        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM], options={"require": ["exp", "jti", "type"]})
-        user_id_str: str = payload.get("user_id")
-        business_id_str: str = payload.get("business_id")
-        token_type: str = payload.get("type", "access")
-        jti: str = payload.get("jti")
-        
-        if user_id_str is None or business_id_str is None or token_type != "access":
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM],
+                             options={"require": ["exp", "jti", "type", "user_id", "business_id"]})
+        if payload["type"] != "access":
             raise credentials_exception
-            
-        
-        user_id = UUID(user_id_str)
-    except (jwt.PyJWTError, ValueError):
-        raise credentials_exception
-        
-    user = db.query(User).filter(
-        User.id == user_id,
-        ~db.query(RevokedToken).filter(RevokedToken.jti == jti).exists(),
-    ).first()
-    if user is None or str(user.business_id) != business_id_str:
+        user = session_user(db, payload)
+    except (jwt.PyJWTError, ValueError, TypeError):
+        raise credentials_exception from None
+    if user is None:
         raise credentials_exception
     request.state.access_claims = payload
     return user

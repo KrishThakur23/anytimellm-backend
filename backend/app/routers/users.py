@@ -9,7 +9,7 @@ from app.database import get_db
 from app.rate_limits import limiter
 from app.models import Business, User, RevokedToken
 from app.schemas import UserRegister, UserLogin, TokenOut, UserOut, BusinessOut, GoogleAuthPayload, GoogleAuthResponse
-from app.services.security import hash_password, verify_password, create_access_token, create_refresh_token, is_token_revoked, get_current_user
+from app.services.security import hash_password, verify_password, issue_session, session_access, is_token_revoked, get_current_user
 
 
 logger = logging.getLogger(__name__)
@@ -54,8 +54,7 @@ def register_user(request: Request, payload: UserRegister, response: Response, d
             "user_id": str(new_user.id),
             "business_id": str(new_biz.id)
         }
-        access_token = create_access_token(token_data)
-        refresh_token = create_refresh_token(token_data)
+        access_token, refresh_token = issue_session(token_data)
 
         # Set secure HttpOnly cookie
         response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=True, samesite="lax")
@@ -89,8 +88,7 @@ def login_user(request: Request, payload: UserLogin, response: Response, db: Ses
         "user_id": str(user.id),
         "business_id": str(user.business_id)
     }
-    access_token = create_access_token(token_data)
-    refresh_token = create_refresh_token(token_data)
+    access_token, refresh_token = issue_session(token_data)
 
     response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=True, samesite="lax")
 
@@ -115,7 +113,8 @@ def refresh_token(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token missing.")
     
     try:
-        payload = jwt.decode(refresh_token_cookie, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
+        payload = jwt.decode(refresh_token_cookie, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM],
+                             options={"require": ["exp", "jti", "type", "user_id", "business_id"]})
         if payload.get("type") != "refresh":
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token type.")
         
@@ -134,33 +133,55 @@ def refresh_token(request: Request, db: Session = Depends(get_db)):
             "user_id": user_id_str,
             "business_id": business_id_str
         }
-        access_token = create_access_token(token_data)
+        access_token = session_access(token_data, jti, payload["exp"])
         
         return TokenOut(
             access_token=access_token,
             token_type="bearer",
             business_id=UUID(business_id_str)
         )
-    except Exception:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired refresh token.")
+    except (jwt.PyJWTError, ValueError, TypeError, AttributeError, OverflowError):
+        raise HTTPException(status_code=401, detail="Invalid or expired refresh token.") from None
 
 @router.post("/logout")
 def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     from datetime import datetime, timezone
 
-    authorization = request.headers.get("authorization", "")
-    tokens = {request.cookies.get("refresh_token"), authorization.removeprefix("Bearer ")}
-    for token in tokens:
+    from sqlalchemy.dialects.postgresql import insert as pg_insert
+    from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+    scheme, _, bearer = request.headers.get("authorization", "").partition(" ")
+    cookie = request.cookies.get("refresh_token")
+    tokens = [(bearer if scheme.lower() == "bearer" else None, "access"), (cookie, "refresh")]
+    revoked = {}
+    clear_cookie = True
+    session_id = None
+    for token, kind in tokens:
         if not token:
             continue
         try:
             claims = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM],
-                                options={"require": ["exp", "jti"]})
+                                options={"require": ["exp", "jti", "type"]})
         except jwt.PyJWTError:
             continue
-        db.merge(RevokedToken(jti=claims["jti"], expires_at=datetime.fromtimestamp(claims["exp"], timezone.utc)))
-    db.commit()
-    response.delete_cookie("refresh_token")
+        if claims["type"] != kind:
+            continue
+        key = claims.get("sid", claims["jti"])
+        if kind == "refresh" and session_id and session_id != key:
+            # Another tab has already signed in to a different session.
+            clear_cookie = False
+            continue
+        if kind == "access":
+            session_id = claims.get("sid")
+        revoked[key] = datetime.fromtimestamp(claims.get("session_exp", claims["exp"]), timezone.utc)
+    if revoked:
+        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        db.execute(insert(RevokedToken).values([
+            dict(jti=key, expires_at=end) for key, end in revoked.items()
+        ]).on_conflict_do_nothing(index_elements=[RevokedToken.jti]))
+        db.commit()
+    if clear_cookie:
+        response.delete_cookie("refresh_token", secure=True, httponly=True, samesite="lax")
     return {"detail": "Logged out successfully."}
 
 @router.get("/business", response_model=BusinessOut)
@@ -219,8 +240,7 @@ def google_auth(request: Request, payload: GoogleAuthPayload, response: Response
             "user_id": str(user.id),
             "business_id": str(user.business_id)
         }
-        access_token = create_access_token(token_data)
-        refresh_token = create_refresh_token(token_data)
+        access_token, refresh_token = issue_session(token_data)
         response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=True, samesite="lax")
         
         return GoogleAuthResponse(
@@ -260,8 +280,7 @@ def google_auth(request: Request, payload: GoogleAuthPayload, response: Response
             "user_id": str(new_user.id),
             "business_id": str(new_biz.id)
         }
-        access_token = create_access_token(token_data)
-        refresh_token = create_refresh_token(token_data)
+        access_token, refresh_token = issue_session(token_data)
         response.set_cookie(key="refresh_token", value=refresh_token, httponly=True, secure=True, samesite="lax")
         
         return GoogleAuthResponse(

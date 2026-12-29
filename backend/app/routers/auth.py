@@ -10,37 +10,17 @@ from typing import List
 from sqlalchemy import func, select, tuple_
 from app.database import get_db
 from app.models import Booking, Business, CalendarSettings, Catalog, Order, Conversation, Message, Document
-from app.schemas import BusinessCreate, BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
+from app.schemas import BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
 from app.services import calendar
 from app.services.leads import record_human_reply
 from app.services.conversations import add_agent_message, notify_order_customer, open_whatsapp_conversation, pause_ai
-from app.services.security import get_current_user, is_token_revoked
+from app.services.security import get_current_user, session_user
 from fastapi.concurrency import run_in_threadpool
 from app.services.whatsapp import send_whatsapp_message, whatsapp_contact
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/businesses", tags=["Businesses & Tenant Settings"])
-
-@router.post("", response_model=BusinessOut, status_code=status.HTTP_201_CREATED)
-def register_business(payload: BusinessCreate, db: Session = Depends(get_db)):
-    """Registers a new business tenant on the platform, providing them an isolated namespace and DB context."""
-    try:
-        new_biz = Business(
-            name=payload.name,
-            api_settings={
-                "system_prompt": f"You are a helpful virtual assistant for {payload.name}. You can answer customer questions about our products, check availability in our database, or help place an order."
-            }
-        )
-        db.add(new_biz)
-        db.commit()
-        db.refresh(new_biz)
-        return new_biz
-    except Exception as e:
-        db.rollback()
-        logger.error(f"Error creating business: {e}")
-        raise HTTPException(status_code=500, detail="Internal server error registering business.")
-
 
 @router.get("/{business_id}", response_model=BusinessOut)
 def get_business_details(
@@ -528,7 +508,7 @@ async def chat_stream(
     def revoked():
         from app.database import SessionLocal
         with SessionLocal() as session:
-            return is_token_revoked(session, payload["jti"])
+            return session_user(session, payload) is None
 
     async def event_generator():
         from app.services.pubsub import chat_pubsub
