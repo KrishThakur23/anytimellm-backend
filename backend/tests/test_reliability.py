@@ -1,13 +1,10 @@
 import asyncio
-import hashlib
-import hmac
-import json
 import unittest
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
 from tests.support import WhatsAppTest, settings
-from app.models import BillingWebhookEvent, Subscription, Message, Order
+from app.models import Subscription, Message, Order
 from app.services.permissions import check_subscription_expiry
 from app.services.pubsub import ChatPubSub
 
@@ -28,21 +25,6 @@ class Reliability(WhatsAppTest):
         r = self.api("POST", "/api/billing/upgrade", json={"plan_type":"GROWTH"})
         self.assertEqual(r.status_code, 503)
         self.assertIsNone(self.db.query(Subscription).filter_by(business_id=self.business_id).first())
-
-    def test_webhook_needs_secret_and_is_idempotent(self):
-        path = "/api/billing/webhook/razorpay"
-        body = json.dumps({"event":"payment.captured", "payload":{"payment":{"entity":{
-            "notes":{"business_id":str(self.business_id)}}}}}).encode()
-        with patch.object(settings, "RAZORPAY_WEBHOOK_SECRET", ""):
-            self.assertEqual(self.client.post(path, content=body).status_code, 503)
-        with patch.object(settings, "RAZORPAY_WEBHOOK_SECRET", "test-only"):
-            self.assertEqual(self.client.post(path, content=body).status_code, 403)
-            headers = {"X-Razorpay-Signature":hmac.new(b"test-only", body, hashlib.sha256).hexdigest()}
-            before = self.db.query(BillingWebhookEvent).count()
-            for result in ("success", "duplicate"):
-                self.assertEqual(self.client.post(path, content=body, headers=headers).json()["status"], result)
-            self.assertEqual(self.db.query(BillingWebhookEvent).count(), before+1)
-            self.assertEqual(self.db.query(BillingWebhookEvent).filter_by(status="ignored").count(), before+1)
 
     def test_logout_and_stream_isolation(self):
         path = f"/api/businesses/{self.business_id}/chats/stream"

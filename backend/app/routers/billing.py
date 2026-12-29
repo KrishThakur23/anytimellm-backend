@@ -1,81 +1,95 @@
-import logging
-from fastapi import APIRouter, Depends, Request, HTTPException, Header
-from sqlalchemy.orm import Session
+from typing import Literal
+from urllib.parse import parse_qsl
 from uuid import UUID
-import json
-import uuid
-from datetime import datetime, timedelta
-from pydantic import BaseModel
 
-from app.database import get_db
+from fastapi import APIRouter, Depends, Request, HTTPException, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
 from app.config import settings
-from app.models import BillingWebhookEvent, Subscription, SubscriptionHistory, AuditLog, Business
-from app.services.billing.provider_interface import get_billing_provider
+from app.database import get_db
+from app.models import PayUOrder
+from app.rate_limits import limiter
+from app.services.billing import payu
 from app.services.security import get_current_user
-
-logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/billing", tags=["Billing"])
 
-@router.post("/webhook/{provider_name}")
-async def receive_billing_webhook(
-    provider_name: str,
-    request: Request,
-    x_razorpay_signature: str = Header(None),
-    db: Session = Depends(get_db)
-):
-    """
-    Receives webhooks from billing providers (Razorpay, Stripe), verifies signature,
-    and logs them to BillingWebhookEvent for idempotency and asynchronous processing.
-    """
-    try:
-        provider = get_billing_provider(provider_name)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Unsupported billing provider.")
-    secret = settings.RAZORPAY_WEBHOOK_SECRET
-    if not secret.strip():
-        raise HTTPException(status_code=503, detail="Billing webhooks are not configured.")
-    raw = await request.body()
-    if len(raw) > 1024 * 1024:
-        raise HTTPException(status_code=413, detail="Billing payload too large.")
-    try:
-        payload_str = raw.decode("utf-8")
-    except UnicodeDecodeError:
-        raise HTTPException(status_code=400, detail="Invalid billing payload.")
-    if not provider.verify_webhook_signature(payload_str, x_razorpay_signature, secret):
-        raise HTTPException(status_code=403, detail="Invalid signature")
-    try:
-        payload_dict = json.loads(payload_str)
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=400, detail="Invalid JSON payload")
-    if not isinstance(payload_dict, dict) or not isinstance(payload_dict.get("event"), str):
-        raise HTTPException(status_code=400, detail="Invalid billing event.")
 
-    event_type = payload_dict["event"]
-    
-    # The same signed body must never apply a second subscription transition.
-    from sqlalchemy.exc import IntegrityError
-    event_id = uuid.uuid5(uuid.NAMESPACE_URL, "razorpay:" + payload_str)
-    webhook_event = BillingWebhookEvent(
-        id=event_id,
-        provider=provider_name.lower(),
-        event_type=event_type,
-        payload=payload_dict,
-        status="pending"
-    )
-    db.add(webhook_event)
-    try:
-        db.flush()
-    except IntegrityError:
-        db.rollback()
-        if db.get(BillingWebhookEvent, event_id):
-            return {"status": "duplicate"}
-        raise
+class Checkout(BaseModel, extra="forbid"):
+    business_id: UUID
+    plan_type: Literal["STARTER", "GROWTH"]
+    months: Literal[1, 12]
+    firstname: str = Field(min_length=1, max_length=50, pattern=r"^[A-Za-z][A-Za-z .'-]*$")
+    phone: str = Field(pattern=r"^[6-9][0-9]{9}$")
 
-    # Provider notes alone cannot establish workspace ownership.
-    webhook_event.status = "ignored"
+
+@router.get("/payu")
+def checkout_state(response: Response, txnid: str | None = None,
+                   user=Depends(get_current_user), db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    if not settings.PAYU_ENABLED or user.role != "owner":
+        return {"enabled": False}
+    payu.validate_config()
+    query = db.query(PayUOrder).filter_by(business_id=user.business_id, environment=settings.PAYU_ENV)
+    if txnid:
+        query = query.filter_by(txnid=txnid)
+    order = query.order_by(PayUOrder.created_at.desc()).first()
+    from app.services.permissions import check_subscription_expiry
+    business_id = user.business_id
+    sub = check_subscription_expiry(db, business_id)
+    result = {"enabled": True, "environment": settings.PAYU_ENV, "business_id": business_id,
+              "can_checkout": sub.status in payu.ELIGIBLE,
+            "payment": {"txnid": order.txnid, "status": order.status,
+                        "plan": order.plan, "months": order.months, "amount": order.amount_paise}
+            if order else None}
     db.commit()
-    return {"status": "success"}
+    return result
+
+
+@router.post("/payu/checkout")
+@limiter.limit("8/minute")
+def checkout(request: Request, response: Response, payload: Checkout,
+             user=Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.role != "owner" or user.business_id != payload.business_id:
+        raise HTTPException(403, "Only the owner can pay for this workspace.")
+    response.headers["Cache-Control"] = "no-store"
+    return payu.new_checkout(db, user, payload)
+
+
+async def callback(request):
+    payu.validate_config()
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/x-www-form-urlencoded":
+        raise HTTPException(415, "Expected a PayU form.")
+    try:
+        pairs = parse_qsl((await request.body()).decode(), keep_blank_values=True,
+                          max_num_fields=128, errors="strict")
+    except ValueError:
+        raise HTTPException(400, "Invalid callback.") from None
+    fields = dict(pairs)
+    if len(fields) != len(pairs) or not payu.verify_callback(fields):
+        raise HTTPException(403, "Invalid PayU signature.")
+    return fields["txnid"]
+
+
+@router.post("/webhook/payu")
+async def webhook(request: Request):
+    txnid = await callback(request)
+    return {"status": await run_in_threadpool(payu.reconcile, txnid)}
+
+
+@router.post("/payu/return")
+async def payment_return(request: Request):
+    txnid = await callback(request)
+    try:
+        await run_in_threadpool(payu.reconcile, txnid)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+    return RedirectResponse(settings.PAYU_WEB_ORIGIN + "/pricing?payment=" + txnid, status_code=303)
+
 
 @router.get("/subscription/{business_id}")
 def get_subscription_status(

@@ -282,6 +282,22 @@ class Subscription(Base):
     business: Mapped["Business"] = relationship(back_populates="subscription")
 
 
+class PayUOrder(Base):
+    __tablename__ = "payu_orders"
+    txnid: Mapped[str] = mapped_column(String(20), primary_key=True)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id"), index=True)
+    # Only one outstanding transaction per workspace. Released on terminal status.
+    open_business: Mapped[Optional[uuid.UUID]] = mapped_column(unique=True)
+    environment: Mapped[str] = mapped_column(String(8))
+    plan: Mapped[str] = mapped_column(String(16))
+    months: Mapped[int] = mapped_column(Integer)
+    amount_paise: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    payment_id: Mapped[Optional[str]] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    next_check: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class SubscriptionHistory(Base):
     __tablename__ = "subscription_history"
     
@@ -335,7 +351,7 @@ class BillingWebhookEvent(Base):
     __tablename__ = "billing_webhook_events"
     
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
-    provider: Mapped[str] = mapped_column(String(50), nullable=False) # e.g., razorpay
+    provider: Mapped[str] = mapped_column(String(50), nullable=False) # e.g., payu
     event_type: Mapped[str] = mapped_column(String(100), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
     status: Mapped[str] = mapped_column(String(50), default="pending") # pending, processed, failed

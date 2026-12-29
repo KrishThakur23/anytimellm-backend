@@ -35,7 +35,12 @@ class Settings(BaseSettings):
     META_TOKEN_KEY: str = ""
     META_GRAPH_VERSION: str = "v27.0"
     META_SIGNUP_VERSION: str = "v4"
-    RAZORPAY_WEBHOOK_SECRET: str = ""
+    PAYU_ENABLED: bool = False
+    PAYU_ENV: str = "test"
+    PAYU_KEY: str = ""
+    PAYU_SALT: str = ""
+    PAYU_API_ORIGIN: str = ""
+    PAYU_WEB_ORIGIN: str = ""
     GOOGLE_CLIENT_ID: str = Field(default="")
 
 

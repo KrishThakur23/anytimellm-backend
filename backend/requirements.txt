@@ -34,3 +34,4 @@ recurring-ical-events>=3.8,<4
 tzdata
 
 cryptography>=42
+python-dateutil>=2.8.2

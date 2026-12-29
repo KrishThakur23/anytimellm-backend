@@ -52,7 +52,7 @@ async def lifespan(app: FastAPI):
             Base.metadata.create_all(bind=conn)
             if engine.dialect.name == "postgresql":
                 # Supabase exposes public tables through its Data API. Only the owner needs access.
-                for table in ("meta_connections", "meta_inbox", "whatsapp_trials", "cycle_customers"):
+                for table in ("meta_connections", "meta_inbox", "whatsapp_trials", "cycle_customers", "payu_orders"):
                     conn.exec_driver_sql(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
         logger.info("Database tables initialized successfully.")
         
@@ -144,6 +144,10 @@ async def lifespan(app: FastAPI):
     scheduler.add_job(scheduled_alerts, 'interval', minutes=1)
     if settings.META_COEXISTENCE_ENABLED:
         scheduler.add_job(meta.recover_inbox, "interval", seconds=10, coalesce=True, misfire_grace_time=10)
+    if settings.PAYU_ENABLED:
+        from app.services.billing.payu import reconcile_due, validate_config
+        validate_config()
+        scheduler.add_job(reconcile_due, "interval", minutes=1, coalesce=True, max_instances=1)
     scheduler.start()
     logger.info("Background jobs started successfully.")
     try:

@@ -1,6 +1,6 @@
 # Subscription enforcement rollout
 
-The enforcement code is separate from the two draft checkout PRs. Online upgrades remain disabled. Do not start a production trial rollout until support has a tested way to apply verified renewals. The clock starts for existing eligible accounts as soon as the new backend checks eligibility.
+Online upgrades default to off. Follow [PayU checkout](PAYU.md) before rolling out trials. The legacy /api/billing/upgrade endpoint stays disabled. The trial clock starts for existing eligible accounts as soon as the new backend checks eligibility.
 
 ## Before rollout
 

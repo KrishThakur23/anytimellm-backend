@@ -13,6 +13,7 @@ from uuid import uuid4
 _tmp = tempfile.TemporaryDirectory()
 os.environ["DATABASE_URL"] = os.environ.get("TEST_DATABASE_URL") or f"sqlite:///{_tmp.name}/test.db"
 os.environ["JWT_SECRET_KEY"] = "test-secret-that-is-long-enough-for-hs256"
+os.environ["PAYU_ENABLED"] = "false"
 os.environ["META_COEXISTENCE_ENABLED"] = "false"
 
 from fastapi.testclient import TestClient
