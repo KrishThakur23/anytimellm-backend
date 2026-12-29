@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.models import Business, Conversation, Document, Message, MetaInbox
 from app.services.agent import agent_graph
+from app.services.agent.graph import Takeover, ModelUnavailable
 from app.services.conversations import (
     add_agent_message, find_whatsapp_conversation, open_whatsapp_conversation, pause_ai, resume_ai
 )
@@ -134,7 +135,7 @@ def record_phone_reply(db: Session, event: WhatsAppEvent):
         return # A chat this workspace has never seen may well be private, so don't store it.
     # Replayed phone messages belong in history but must never shorten an active takeover.
     sent_at = datetime.utcfromtimestamp(event.sent_at)
-    if not conversation.is_ai_paused or (
+    if not conversation.is_ai_paused or conversation.ai_pause_reason == "human_sending" or (
         conversation.ai_pause_reason == "phone_reply"
         and (conversation.ai_paused_at is None or sent_at > to_utc(conversation.ai_paused_at))
     ):
@@ -207,12 +208,12 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
     db.commit()
     try:
         reply, documents = await run_in_threadpool(
-            ask_agent, messages + [HumanMessage(content=event.text)], business_id, customer_id
+            ask_agent, messages + [HumanMessage(content=event.text)], business_id, customer_id, conversation_id
         )
         document_failed = False
         for document in documents:
             db.refresh(conversation)
-            if conversation.is_ai_paused:
+            if conversation.is_ai_paused or conversation.status != "active":
                 return
             checkpoint(db, event, "working")
             db.commit()
@@ -228,7 +229,7 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
                 db.commit()
             return
         db.refresh(conversation)
-        if conversation.is_ai_paused:
+        if conversation.is_ai_paused or conversation.status != "active":
             return
         if document_failed:
             pause_ai(conversation, "document_failed")
@@ -242,6 +243,11 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
             logger.error(f"AI reply in conversation {conversation_id} wasn't confirmed: {e.detail}")
             needs_review(db, conversation, "reply_unconfirmed")
             add_agent_message(db, conversation, f"[Delivery not confirmed] {reply}")
+    except Takeover:
+        db.rollback()
+    except ModelUnavailable:
+        db.rollback()
+        needs_review(db, conversation, "reply_failed")
     except Exception:
         db.rollback()
         needs_review(db, conversation, "reply_unconfirmed")
@@ -265,12 +271,13 @@ async def deliver_document(db: Session, conversation: Conversation, contact: str
     return True
 
 
-def ask_agent(messages: List[BaseMessage], business_id: UUID, customer_id: UUID) -> Tuple[str, List[dict]]:
+def ask_agent(messages: List[BaseMessage], business_id: UUID, customer_id: UUID, conversation_id: UUID) -> Tuple[str, List[dict]]:
     """The AI's reply, and the files to send with it."""
     result = agent_graph.invoke({
         "messages": messages,
         "business_id": str(business_id),
         "customer_id": str(customer_id),
+        "conversation_id": str(conversation_id),
         "db_results": None,
         "vector_results": None,
         "next_action": None

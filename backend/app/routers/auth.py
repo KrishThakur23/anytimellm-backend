@@ -13,10 +13,11 @@ from app.models import Booking, Business, CalendarSettings, Catalog, Order, Conv
 from app.schemas import BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
 from app.services import calendar
 from app.services.leads import record_human_reply
-from app.services.conversations import add_agent_message, notify_order_customer, open_whatsapp_conversation, pause_ai
+from app.services.conversations import find_whatsapp_conversation, resume_ai, add_agent_message, notify_order_customer, open_whatsapp_conversation, pause_ai
 from app.services.security import get_current_user, session_user
 from fastapi.concurrency import run_in_threadpool
-from app.services.whatsapp import send_whatsapp_message, whatsapp_contact
+from app.services.pubsub import chat_pubsub
+from app.services.whatsapp import WhatsAppError, send_whatsapp_message, whatsapp_contact
 
 logger = logging.getLogger(__name__)
 
@@ -543,6 +544,35 @@ async def chat_stream(
     return StreamingResponse(event_generator(), media_type="text/event-stream", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
+async def operator_send(db, business_id, conv, contact, content):
+    # Commit the takeover before network I/O so an in-flight agent sees it.
+    # Only undo our own pause on a definite rejection.
+    from datetime import datetime
+    reserved = False
+    if conv is not None:
+        stamp = datetime.utcnow()
+        chat_id = conv.id
+        reserved = db.query(Conversation).filter_by(
+            id=chat_id, business_id=business_id, is_ai_paused=False
+        ).update(dict(is_ai_paused=True, ai_pause_reason="human_sending", ai_paused_at=stamp),
+                 synchronize_session=False)
+    db.commit()
+    if reserved:
+        chat_pubsub.publish(str(business_id), "refresh")
+    try:
+        return await send_whatsapp_message(business_id, contact, content)
+    except WhatsAppError as error:
+        if reserved:
+            changes = (dict(ai_pause_reason="reply_unconfirmed") if error.code == "unconfirmed"
+                       else dict(is_ai_paused=False, ai_pause_reason=None, ai_paused_at=None))
+            db.query(Conversation).filter_by(
+                id=chat_id, business_id=business_id, ai_pause_reason="human_sending", ai_paused_at=stamp
+            ).update(changes, synchronize_session=False)
+            db.commit()
+            chat_pubsub.publish(str(business_id), "refresh")
+        raise
+
+
 @router.post("/{business_id}/chats/{conversation_id}/messages", response_model=MessageOut)
 async def send_manual_chat_reply(
     business_id: UUID,
@@ -572,9 +602,7 @@ async def send_manual_chat_reply(
     if not contact:
         raise HTTPException(status_code=400, detail="Customer phone number not configured.")
 
-    # Send first: a reply that didn't go out must not look delivered in the dashboard.
-    db.rollback()  # End read-only transaction before waiting for Meta.
-    sent = await send_whatsapp_message(business_id, contact, payload.content)
+    sent = await operator_send(db, business_id, conv, contact, payload.content)
     record_human_reply(db, conv)
     pause_ai(conv, "human_takeover")
     return add_agent_message(db, conv, payload.content, sent["id"])
@@ -603,10 +631,12 @@ def update_conversation_status(
         raise HTTPException(status_code=404, detail="Conversation not found.")
         
     if "is_ai_paused" in payload:
-        conv.is_ai_paused = bool(payload["is_ai_paused"])
-        if not conv.is_ai_paused:
-            conv.ai_pause_reason = None
-            conv.ai_paused_at = None
+        if not isinstance(payload["is_ai_paused"], bool):
+            raise HTTPException(422, "Choose whether to pause the assistant.")
+        if payload["is_ai_paused"]:
+            pause_ai(conv, "human_takeover")
+        else:
+            resume_ai(conv)
             
     if "status" in payload:
         conv.status = payload["status"]
@@ -614,6 +644,7 @@ def update_conversation_status(
     try:
         db.commit()
         db.refresh(conv)
+        chat_pubsub.publish(str(business_id), "refresh")
         
         msgs = recent_messages(db, [conv.id])[conv.id]
         mapped_msgs = msgs[-CHAT_BATCH:]
@@ -631,7 +662,9 @@ def update_conversation_status(
             last_message_content=last_msg,
             messages=mapped_msgs,
             has_older=len(msgs) > CHAT_BATCH,
-            is_ai_paused=conv.is_ai_paused
+            is_ai_paused=conv.is_ai_paused,
+            ai_pause_reason=conv.ai_pause_reason,
+            ai_paused_at=conv.ai_paused_at,
         )
     except Exception as e:
         db.rollback()
@@ -659,11 +692,10 @@ async def initiate_new_chat(
         raise HTTPException(status_code=400, detail="Enter the full phone number, including the country code.")
 
     # Send first, so a number that isn't on WhatsApp doesn't leave an empty chat behind.
-    db.rollback()  # End read-only transaction before waiting for Meta.
-    sent = await send_whatsapp_message(business_id, contact, payload.message)
+    existing = find_whatsapp_conversation(db, business_id, contact)
+    sent = await operator_send(db, business_id, existing, contact, payload.message)
     conv, is_new = open_whatsapp_conversation(db, business_id, sent["contact"], payload.customer_name or "Customer")
-    if is_new:
-        pause_ai(conv, "human_initiated")
+    pause_ai(conv, "human_initiated" if is_new else "human_takeover")
     record_human_reply(db, conv)
     add_agent_message(db, conv, payload.message, sent["id"])
     

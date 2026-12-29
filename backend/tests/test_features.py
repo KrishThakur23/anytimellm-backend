@@ -661,4 +661,24 @@ class Documents(FeatureTest):
         self.ok("DELETE", f"/api/ingest/{self.business_id}/documents/{scan['id']}", 204)
 
 
+class ToolHandoff(FeatureTest):
+    def test_takeover_blocks_order_after_model_started(self):
+        def owner_reply(_):
+            self.event("I'll help", direction="outgoing")
+            return ("place_order_tool", {"order_items_json": "[]"})
+
+        with patch("app.services.agent.graph.real_tools.place_order_tool") as place:
+            self.say("Order please", owner_reply)
+            place.assert_not_called()
+        self.assertEqual(self.chat().ai_pause_reason, "phone_reply")
+        self.assertFalse(self.outbox.sent)
+
+    def test_provider_outage_pauses_until_review(self):
+        from app.services.agent.graph import ModelUnavailable
+        with patch.object(self.model, "invoke", side_effect=ModelUnavailable()):
+            self.event("Are you open?")
+        self.assertFalse(self.outbox.sent)
+        self.assertEqual(self.chat().ai_pause_reason, "reply_failed")
+
+
 del WhatsAppTest, FeatureTest # so that the base classes aren't run as tests themselves

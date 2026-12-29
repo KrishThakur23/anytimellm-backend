@@ -1,13 +1,14 @@
 import logging
+from uuid import UUID
 from typing import Literal, Dict, Any
-from langchain_core.messages import SystemMessage, AIMessage, ToolMessage
+from langchain_core.messages import SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, END
 
 from app.config import settings
 from app.database import SessionLocal
-from app.models import Business
+from app.models import Business, Conversation
 from app.services.agent.state import AgentState
 from app.services.agent import business_tools, tools as real_tools
 
@@ -55,7 +56,7 @@ class FallbackLLM:
                 "model_id": "gemini-2.5-flash",
                 "client": ChatGoogleGenerativeAI(
                     model="gemini-2.5-flash",
-                    google_api_key=settings.GEMINI_API_KEY,
+                    google_api_key=settings.GEMINI_API_KEY, timeout=15, max_retries=1,
                     temperature=0.2
                 ).bind_tools(tools)
             })
@@ -67,7 +68,7 @@ class FallbackLLM:
                 "model_id": "gemini-3.1-flash-lite",
                 "client": ChatGoogleGenerativeAI(
                     model="gemini-3.1-flash-lite",
-                    google_api_key=settings.GEMINI_API_KEY,
+                    google_api_key=settings.GEMINI_API_KEY, timeout=15, max_retries=1,
                     temperature=0.2
                 ).bind_tools(tools)
             })
@@ -81,91 +82,53 @@ class FallbackLLM:
                     "model_id": "gpt-4o-mini",
                     "client": ChatOpenAI(
                         model="gpt-4o-mini",
-                        api_key=settings.OPENAI_API_KEY,
+                        api_key=settings.OPENAI_API_KEY, timeout=15, max_retries=0,
                         temperature=0.2
                     ).bind_tools(tools)
                 })
             except Exception as e:
                 logger.error(f"Failed to load langchain-openai client: {e}")
             
-        # Fallback to local mock if no API keys are configured
-        if not self.models_config:
-            logger.warning("No LLM API keys configured. Falling back to local Mock LLM.")
-            self.models_config.append({
-                "name": "Mock LLM",
-                "model_id": "mock-llm",
-                "client": self._get_mock_client()
-            })
-
-    def _get_mock_client(self):
-        class MockClient:
-            def invoke(self, messages, **kwargs):
-                if messages and messages[-1].__class__.__name__ == "ToolMessage":
-                    tool_msg = messages[-1]
-                    return AIMessage(content=f"I have successfully executed the tool '{tool_msg.name}'. Result details: {tool_msg.content}")
-
-                last_msg = messages[-1].content.lower()
-                if "catalog" in last_msg or "price" in last_msg or "menu" in last_msg:
-                    return AIMessage(
-                        content="Let me look up the catalog for you.",
-                        tool_calls=[{
-                            "name": "query_catalog_sql_tool",
-                            "args": {"search_query": "deep clean"},
-                            "id": "call_mock_sql_1"
-                        }]
-                    )
-                elif "order" in last_msg or "buy" in last_msg:
-                    return AIMessage(
-                        content="Submitting order.",
-                        tool_calls=[{
-                            "name": "place_order_tool",
-                            "args": {"order_items_json": '[{"name": "Prophylaxis Deep Cleaning", "quantity": 1}]'},
-                            "id": "call_mock_order_1"
-                        }]
-                    )
-                elif "info" in last_msg or "policy" in last_msg:
-                    return AIMessage(
-                        content="Checking files.",
-                        tool_calls=[{
-                            "name": "query_vector_store_tool",
-                            "args": {"query": last_msg},
-                            "id": "call_mock_vector_1"
-                        }]
-                    )
-                return AIMessage(content="Hello! I'm AnytimeLLM's assistant. How can I help you check the catalog, make an order, or read our docs?")
-        return MockClient()
-
     def invoke(self, messages, **kwargs):
-        attempts = 2  # First run + 1 retry of the whole list
-        
-        for attempt in range(1, attempts + 1):
-            if attempt > 1:
-                print(f"\n[LLM FALLBACK CHAIN] >>> Starting Retry Cycle #{attempt - 1} of the entire model sequence...")
-                logger.info(f"Starting Retry Cycle #{attempt - 1} of the entire model sequence")
-                
-            for idx, model_info in enumerate(self.models_config):
-                name = model_info["name"]
-                model_id = model_info["model_id"]
-                client = model_info["client"]
-                
-                print(f"[LLM EXECUTION] Attempting model {idx+1}/{len(self.models_config)}: {name} ({model_id}) [Cycle {attempt}]")
-                logger.info(f"Attempting model {name} ({model_id}) [Cycle {attempt}]")
-                
-                try:
-                    response = client.invoke(messages, **kwargs)
-                    print(f"[LLM SUCCESS] Model {name} ({model_id}) succeeded!")
-                    logger.info(f"Model {name} ({model_id}) succeeded")
+        # Only retry inference. Never replay a graph that may have changed an order.
+        for model in self.models_config:
+            try:
+                response = model["client"].invoke(messages, **kwargs)
+                content = response.content
+                if isinstance(content, list):
+                    content = "".join(
+                        block if isinstance(block, str) else block.get("text", "")
+                        for block in content if isinstance(block, str) or
+                        (isinstance(block, dict) and block.get("type") == "text")
+                    )
+                if response.tool_calls or (isinstance(content, str) and content.strip()):
                     return response
-                except Exception as e:
-                    error_msg = str(e)
-                    print(f"[LLM FALLBACK WARNING] Model {name} ({model_id}) failed: {error_msg}")
-                    logger.warning(f"Model {name} ({model_id}) failed: {error_msg}")
-                    
-        # Graceful fallback response if all models and retries fail
-        error_reply = "I'm sorry, I am currently experiencing connection issues with my reasoning models. Please try again in a few moments."
-        print(f"[LLM FALLBACK ERROR] All models and retries failed. Returning graceful fallback reply.")
-        logger.error("All models and retries failed. Returning graceful fallback reply.")
-        return AIMessage(content=error_reply)
+            except Exception as exc:
+                logger.warning("Model %s unavailable (%s)", model["model_id"], type(exc).__name__)
+        raise ModelUnavailable("No model returned a usable response")
+
+
+class ModelUnavailable(RuntimeError):
+    pass
+
+
+class Takeover(RuntimeError):
+    pass
+
+
+def require_active_chat(state):
+    # Web chat has a separate session. WhatsApp must honor a takeover between
+    # model calls, including when a model has just proposed a tool action.
+    if not state.get("conversation_id"):
+        return
+    with SessionLocal() as db:
+        active = db.query(Conversation.id).filter_by(
+            id=UUID(state["conversation_id"]), business_id=UUID(state["business_id"]),
+            customer_id=UUID(state["customer_id"]), channel="whatsapp", status="active",
+            is_ai_paused=False,
+        ).first()
+    if not active:
+        raise Takeover()
 
 
 def get_llm():
@@ -180,6 +143,7 @@ def get_llm():
 
 def agent_node(state: AgentState) -> Dict[str, Any]:
     """Invokes the Gemini LLM model with state history and business custom context."""
+    require_active_chat(state)
     logger.info("Executing Agent Node")
     
     # Query business name and customized prompt from DB
@@ -200,7 +164,7 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
             extra_tools, notes = business_tools.for_business(db, business)
             can_book_times = business_tools.check_availability_tool in extra_tools
     except Exception as e:
-        logger.error(f"Error querying business settings: {e}")
+        raise ModelUnavailable("Could not load business settings") from e
     finally:
         db.close()
 
@@ -280,6 +244,7 @@ def execute_tools_node(state: AgentState) -> Dict[str, Any]:
         return {"messages": []}
         
     for tool_call in last_message.tool_calls:
+        require_active_chat(state)
         tool_name = tool_call["name"]
         arguments = tool_call["args"]
         call_id = tool_call.get("id", "call_default")

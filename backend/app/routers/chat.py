@@ -1,5 +1,6 @@
 import logging
 import jwt
+from app.services.agent.graph import ModelUnavailable
 from app.config import settings
 from urllib.parse import quote
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -181,6 +182,9 @@ def chat_with_agent(
             ]
         )
 
+    except ModelUnavailable:
+        db.rollback()
+        raise HTTPException(503, "The assistant is unavailable. Check any orders or bookings before trying again.") from None
     except Exception as e:
         db.rollback()
         logger.error(f"Error executing chat loop: {e}")
