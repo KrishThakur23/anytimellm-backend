@@ -19,7 +19,7 @@ from app.services.conversations import (
 )
 from app.services.documents import MARKER, MIME_TYPES, sent_documents
 from app.services.leads import is_lead_contact, record_human_reply, send_alerts
-from app.services.permissions import check_can_use_bot, check_conversation_limit
+from app.services.permissions import admit_customer
 from app.services.pubsub import chat_pubsub
 from app.services.whatsapp import WhatsAppError, send_whatsapp_document, send_whatsapp_message
 
@@ -189,8 +189,7 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
         and now - datetime.utcfromtimestamp(event.sent_at) <= MAX_REPLY_DELAY
         # People on the team answer the alerts they get, and they aren't customers.
         and not is_lead_contact(db, business_id, event.contact)
-        and check_can_use_bot(db, business_id)
-        and check_conversation_limit(db, business_id)
+        and admit_customer(db, business_id, customer_id)
     )
     if not saved:
         if should_answer:

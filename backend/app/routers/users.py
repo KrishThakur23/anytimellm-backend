@@ -103,6 +103,7 @@ def get_user_profile(current_user: User = Depends(get_current_user), db: Session
     """Retrieve details of the currently authenticated admin user."""
     from app.services.permissions import check_subscription_expiry
     check_subscription_expiry(db, current_user.business_id)
+    db.commit()
     return current_user
 
 @router.post("/refresh", response_model=TokenOut)

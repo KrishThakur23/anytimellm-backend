@@ -21,12 +21,14 @@ def sweep_expired_subscriptions():
         db.commit()
         from app.services.permissions import check_subscription_expiry
         
-        # Only past-due subscriptions have a grace period.
-        subs = db.query(Subscription).filter(Subscription.status == "past_due").all()
-        for sub in subs:
-            # We rely on the core logic function to enforce the 24h grace period
-            check_subscription_expiry(db, sub.business_id)
-            
+        due = db.query(Subscription.business_id).filter(
+            (Subscription.status == "past_due") |
+            (Subscription.status.in_(("active", "trialing")) &
+             (Subscription.subscription_end_date <= func.now()))
+        ).all()
+        for (business_id,) in due:
+            check_subscription_expiry(db, business_id)
+            db.commit()
     except Exception as e:
         logger.error(f"Error during sweep_expired_subscriptions: {e}")
     finally:

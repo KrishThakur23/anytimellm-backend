@@ -54,6 +54,7 @@ class Outbox:
 
 class WhatsAppTest(unittest.TestCase):
     mock_delivery = True
+    paid_workspace = True
     @classmethod
     def setUpClass(cls):
         Base.metadata.create_all(engine)
@@ -88,6 +89,14 @@ class WhatsAppTest(unittest.TestCase):
         self.asked.append([m.content for m in state["messages"]])
         return {"messages": [AIMessage(content=f"Answer {len(self.asked)}")]}
 
+    def activate_plan(self, business_id):
+        from datetime import datetime, timedelta, timezone
+        from app.models import Subscription
+        now = datetime.now(timezone.utc)
+        self.db.add(Subscription(business_id=business_id, status="active",
+                                 subscription_start_date=now, subscription_end_date=now+timedelta(days=30)))
+        self.db.commit()
+
     def make_business(self):
         business = Business(name="Shop", api_settings={})
         self.db.add(business)
@@ -95,6 +104,8 @@ class WhatsAppTest(unittest.TestCase):
         user = User(business_id=business.id, email=f"{uuid4()}@example.com", hashed_password="x")
         self.db.add(user)
         self.db.commit()
+        if self.paid_workspace:
+            self.activate_plan(business.id)
         token = create_access_token({"user_id": str(user.id), "business_id": str(business.id), "email": user.email})
         return business.id, {"Authorization": f"Bearer {token}"}
 

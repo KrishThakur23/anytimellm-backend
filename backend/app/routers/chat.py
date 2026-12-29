@@ -15,7 +15,7 @@ from app.models import Business, Customer, Conversation, Message
 from app.schemas import ChatAttachment, ChatMessageIn, ChatMessageOut
 from app.services.agent import agent_graph
 from app.services.documents import MARKER, MIME_TYPES, sent_documents, shared_document
-from app.services.permissions import check_can_use_bot, check_conversation_limit
+from app.services.permissions import admit_customer
 from app.services.analytics import log_conversion_event
 from datetime import datetime, timedelta, timezone
 
@@ -122,7 +122,7 @@ def chat_with_agent(
         }
 
         # 5.5 Check Billing Permissions
-        if not check_can_use_bot(db, business_id) or not check_conversation_limit(db, business_id):
+        if not admit_customer(db, business_id, customer.id):
             # Still log the customer message but return a polite bot unavailability message
             cust_msg = Message(
                 conversation_id=conversation.id,

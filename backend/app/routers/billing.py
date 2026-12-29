@@ -87,15 +87,21 @@ def get_subscription_status(
     if current_user.business_id != business_id:
         raise HTTPException(status_code=403, detail="Not authorized.")
         
-    sub = db.query(Subscription).filter(Subscription.business_id == business_id).first()
-    if not sub:
-        raise HTTPException(status_code=404, detail="Subscription not found.")
-        
-    return {
-        "plan_type": sub.plan_type,
-        "status": sub.status,
-        "subscription_end_date": sub.subscription_end_date
+    from app.services.permissions import check_subscription_expiry, allowed, cycle_query, GRACE, utc, customer_limit
+    sub = check_subscription_expiry(db, business_id)
+    result = {
+        "plan_type": sub.plan_type, "status": sub.status,
+        "reason": sub.subscription_status_reason,
+        "subscription_start_date": utc(sub.subscription_start_date) if sub.subscription_start_date else None,
+        "subscription_end_date": utc(sub.subscription_end_date) if sub.subscription_end_date else None,
+        "grace_end": utc(sub.payment_failed_at) + GRACE if sub.status == "past_due" else None,
+        "can_use_bot": allowed(db, sub),
+        "customers_used": cycle_query(db, sub).count(),
+        "customer_limit": customer_limit(db, sub),
     }
+    db.commit()
+    return result
+
 
 class UpgradeRequest(BaseModel):
     plan_type: str

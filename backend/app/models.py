@@ -250,14 +250,30 @@ class User(Base):
 
 # --- Billing & Subscription Models ---
 
+class WhatsAppTrial(Base):
+    __tablename__ = "whatsapp_trials"
+    # Retain eligibility history even if the workspace or connection is removed.
+    number_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    business_id: Mapped[uuid.UUID] = mapped_column(unique=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class CycleCustomer(Base):
+    __tablename__ = "cycle_customers"
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), primary_key=True)
+    cycle_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    customer_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+
+
 class Subscription(Base):
     __tablename__ = "subscriptions"
     
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, unique=True)
     plan_type: Mapped[str] = mapped_column(String(50), default="STARTER") # STARTER, GROWTH, ENTERPRISE
-    status: Mapped[str] = mapped_column(String(50), default="active") # active, pending_payment, past_due, canceled, expired, suspended
+    status: Mapped[str] = mapped_column(String(50), default="pending_payment") # trialing, active, pending_payment, past_due, canceled, expired, suspended
     subscription_status_reason: Mapped[Optional[str]] = mapped_column(String(100), nullable=True) # expired_trial, payment_failed, etc.
+    payment_failed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     subscription_start_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     subscription_end_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)

@@ -1,85 +1,143 @@
-import logging
-from datetime import datetime, timedelta
-from typing import Dict, Any, Optional
+"""Subscription rules. Callers commit together with the operation they authorize."""
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from uuid import UUID
 
-from sqlalchemy.orm import Session
 from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
-from app.models import Subscription, PlanEntitlement, AuditLog, Business, Document, Conversation
+from app.models import CycleCustomer, Document, MetaConnection, PlanEntitlement, Subscription, WhatsAppTrial
 
-logger = logging.getLogger(__name__)
+TRIAL = timedelta(days=7)
+GRACE = timedelta(hours=24)
+
+
+def utc(value):
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def verified_number(db, business_id):
+    phone = db.query(MetaConnection.phone).filter_by(business_id=business_id, active=True).scalar()
+    return sha256(phone.encode()).hexdigest() if phone else None
+
 
 def check_subscription_expiry(db: Session, business_id: UUID) -> Subscription:
-    """
-    Retrieves or initializes subscription status for a business.
-    All workspaces default to active status.
-    """
-    sub = db.query(Subscription).filter(Subscription.business_id == business_id).first()
-    from datetime import timezone
-    now = datetime.now(timezone.utc)
-    
+    insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+    query = db.query(Subscription).filter_by(business_id=business_id).populate_existing().with_for_update()
+    sub = query.first()
     if not sub:
-        # First messages from different customers can initialize the same workspace.
-        from sqlalchemy.dialects.postgresql import insert as pg_insert
-        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
         db.execute(insert(Subscription).values(
-            business_id=business_id, plan_type="STARTER", status="active"
+            business_id=business_id, plan_type="STARTER", status="pending_payment",
+            subscription_status_reason="awaiting_verification"
         ).on_conflict_do_nothing(index_elements=[Subscription.business_id]))
-        db.commit()
-        sub = db.query(Subscription).filter_by(business_id=business_id).one()
+        sub = query.one()
+    now = now_utc()
+    legacy = sub.status == "active" and sub.subscription_end_date is None
+    waiting = sub.status == "pending_payment" and sub.subscription_status_reason in ("awaiting_verification", "trial_used")
+    if (waiting or legacy) and sub.plan_type == "STARTER":
+        digest = verified_number(db, business_id)
+        sub.status = "pending_payment"
+        sub.subscription_status_reason = "awaiting_verification"
+        if digest:
+            claimed = db.execute(insert(WhatsAppTrial).values(
+                business_id=business_id, number_digest=digest, started_at=now
+            ).on_conflict_do_nothing()).rowcount
+            if claimed:
+                sub.status = "trialing"
+                sub.subscription_status_reason = "verified_number"
+                sub.subscription_start_date = now
+                sub.subscription_end_date = now + TRIAL
+            else:
+                sub.subscription_status_reason = "trial_used"
+    elif legacy:
+        sub.status = "pending_payment"
+        sub.subscription_status_reason = "missing_term"
 
-    if sub.status == "past_due" and sub.updated_at:
-        # Check if 24-hour grace period has passed
-        updated = sub.updated_at
-        if updated.tzinfo is None:
-            updated = updated.replace(tzinfo=timezone.utc)
-        if now - updated > timedelta(hours=24):
+    if sub.status == "past_due":
+        # Freeze the first failure time. Subsequent account edits must not extend grace.
+        if not sub.payment_failed_at:
+            sub.payment_failed_at = sub.updated_at or now
+        if now >= utc(sub.payment_failed_at) + GRACE:
             sub.status = "expired"
             sub.subscription_status_reason = "grace_period_ended"
-            db.commit()
-            db.refresh(sub)
-
+    elif sub.status in ("trialing", "active"):
+        sub.payment_failed_at = None
+        if not sub.subscription_end_date or now >= utc(sub.subscription_end_date):
+            sub.subscription_status_reason = "expired_trial" if sub.status == "trialing" else "term_ended"
+            sub.status = "expired"
+    db.flush()
     return sub
 
-def get_business_entitlements(db: Session, business_id: UUID) -> Dict[str, Any]:
-    """
-    Returns the current entitlements for a business, factoring in their subscription status.
-    If expired or suspended, premium features are disabled.
-    """
-    sub = check_subscription_expiry(db, business_id)
-    
-    entitlements = db.query(PlanEntitlement).filter(PlanEntitlement.plan_type == sub.plan_type).first()
-    
-    if not entitlements:
-        # Fallback to defaults if missing
-        return {
-            "max_documents": 20,
-            "max_conversations": 500,
-            "max_agents": 1,
-            "max_products": 50,
-            "max_integrations": 2,
-            "max_users": 1,
-            "can_use_bot": sub.status in ["active", "past_due"],
-            "status": sub.status
-        }
-        
-    return {
-        "max_documents": entitlements.max_documents,
-        "max_conversations": entitlements.max_conversations,
-        "max_agents": entitlements.max_agents,
-        "max_products": entitlements.max_products,
-        "max_integrations": entitlements.max_integrations,
-        "max_users": entitlements.max_users,
-        "can_use_bot": sub.status in ["active", "past_due"],
-        "status": sub.status
-    }
 
-def check_can_use_bot(db: Session, business_id: UUID) -> bool:
-    """Convenience method to quickly check if a business can use the AI bot."""
-    ent = get_business_entitlements(db, business_id)
-    return ent.get("can_use_bot", False)
+def customer_limit(db, sub):
+    plan = db.get(PlanEntitlement, sub.plan_type)
+    if not plan:
+        return 500 if sub.plan_type == "STARTER" else 0
+    limit = plan.max_conversations
+    # Pricing quotes monthly units. Annual prepayment pools all twelve months.
+    if limit > 0 and sub.subscription_start_date and sub.subscription_end_date:
+        duration = utc(sub.subscription_end_date) - utc(sub.subscription_start_date)
+        if duration.days in (365, 366):
+            return 12 * limit
+    return limit
+
+
+def allowed(db, sub):
+    if sub.plan_type != "STARTER" and not db.get(PlanEntitlement, sub.plan_type):
+        return False
+    if sub.status == "trialing":
+        digest = verified_number(db, sub.business_id)
+        return bool(digest and db.query(WhatsAppTrial).filter_by(
+            number_digest=digest, business_id=sub.business_id
+        ).first())
+    return sub.status in ("active", "past_due")
+
+
+def get_business_entitlements(db, business_id):
+    sub = check_subscription_expiry(db, business_id)
+    plan = db.get(PlanEntitlement, sub.plan_type)
+    limits = dict(max_documents=20, max_conversations=500, max_agents=1,
+                  max_products=50, max_integrations=2, max_users=1)
+    if plan:
+        limits = {key: getattr(plan, key) for key in limits}
+    elif sub.plan_type != "STARTER":
+        limits = {key: 0 for key in limits}
+    limits["max_conversations"] = customer_limit(db, sub)
+    return dict(limits, can_use_bot=allowed(db, sub), status=sub.status)
+
+
+def check_can_use_bot(db, business_id):
+    return allowed(db, check_subscription_expiry(db, business_id))
+
+
+def cycle_query(db, sub):
+    start = sub.subscription_start_date or sub.created_at
+    return db.query(CycleCustomer).filter_by(business_id=sub.business_id, cycle_start=start)
+
+
+def admit_customer(db, business_id, customer_id):
+    # The subscription row stays locked until the caller saves the inbound message.
+    # Existing customers continue at the cap. A new prepaid term uses a new key.
+    sub = check_subscription_expiry(db, business_id)
+    if not allowed(db, sub):
+        return False
+    limit = customer_limit(db, sub)
+    usage = cycle_query(db, sub)
+    if usage.filter_by(customer_id=customer_id).first():
+        return True
+    if limit != -1 and usage.count() >= limit:
+        return False
+    db.add(CycleCustomer(business_id=business_id, customer_id=customer_id,
+                         cycle_start=sub.subscription_start_date or sub.created_at))
+    db.flush()
+    return True
+
 
 def check_document_limit(db: Session, business_id: UUID) -> bool:
     """Checks if the business can upload another document based on their entitlements."""
@@ -91,26 +149,3 @@ def check_document_limit(db: Session, business_id: UUID) -> bool:
         
     current_docs = db.query(func.count(Document.id)).filter(Document.business_id == business_id).scalar()
     return current_docs < max_docs
-
-def check_conversation_limit(db: Session, business_id: UUID) -> bool:
-    """
-    Checks if the business can start/continue a conversation based on the 30-day active customers logic.
-    """
-    ent = get_business_entitlements(db, business_id)
-    max_convos = ent.get("max_conversations", 0)
-    
-    if max_convos == -1: # Unlimited
-        return True
-        
-    # We define a 'conversation' conceptually as unique customers interacted with in the last 30 days
-    # (In a full implementation, you'd calculate rolling 30-day active customers)
-    from datetime import timezone
-    thirty_days_ago = datetime.now(timezone.utc) - timedelta(days=30)
-    current_convos = (
-        db.query(func.count(func.distinct(Conversation.customer_id)))
-        .filter(Conversation.business_id == business_id)
-        .filter(Conversation.created_at >= thirty_days_ago)
-        .scalar()
-    )
-    
-    return current_convos < max_convos

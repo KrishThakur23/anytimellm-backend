@@ -13,6 +13,7 @@ from app.services.pubsub import ChatPubSub
 
 
 class Reliability(WhatsAppTest):
+    paid_workspace = False
     def test_google_requires_configured_audience(self):
         with patch.object(settings, "GOOGLE_CLIENT_ID", ""):
             self.assertEqual(self.client.post("/api/auth/google", json={"credential":"test"}).status_code, 503)
@@ -93,6 +94,7 @@ class Reliability(WhatsAppTest):
         self.assertEqual(self.client.get(path + "/analytics", headers=other).status_code, 403)
 
     def test_web_session_continuity_and_isolation(self):
+        self.activate_plan(self.business_id)
         url = f"/api/chat/{self.business_id}"
         body = {"content":"Hello", "customer_phone":"test"}
         with patch("app.routers.chat.agent_graph") as graph:

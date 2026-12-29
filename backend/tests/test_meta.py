@@ -22,6 +22,7 @@ HOOK = "/api/webhooks/meta"
 
 class Coexistence(WhatsAppTest):
     mock_delivery = False
+    paid_workspace = False
     def setUp(self):
         from app.rate_limits import limiter
         limiter.reset()

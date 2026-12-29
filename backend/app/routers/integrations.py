@@ -95,6 +95,8 @@ async def finish_meta(request: Request, payload: MetaSignup, current_user: User 
             raise meta_cloud.GraphError(None)
         if not db.query(MetaConnection).filter_by(generation=generation).update({"active": True, "busy_until": None}):
             raise HTTPException(409, "Connection cancelled.")
+        from app.services.permissions import check_subscription_expiry
+        check_subscription_expiry(db, business_id)
         db.commit()
     except Exception:
         db.rollback()
