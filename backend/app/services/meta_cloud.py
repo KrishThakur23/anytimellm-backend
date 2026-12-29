@@ -140,6 +140,6 @@ async def send(link, to, text=None, document=None):
 def status(link):
     code = link.error_code
     active = link.active and ready() and code not in ("190", "131031")
-    return {"provider": "meta", "phone": link.phone, "name": link.name, "qr": None, "reason": None,
+    return {"provider": "meta", "phone": link.phone, "name": link.name,
             "status": "linked" if active else "stopped",
             "diagnostic": GraphError(code).detail if code else None}

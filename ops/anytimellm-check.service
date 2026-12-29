@@ -1,5 +1,5 @@
 [Unit]
-Description=Check AnytimeLLM API, database, gateway and disk
+Description=Check AnytimeLLM API, database, Meta configuration and disk
 After=network-online.target
 
 [Service]

@@ -10,7 +10,7 @@ from slowapi.middleware import SlowAPIMiddleware
 
 from app.config import settings
 from app.database import engine, Base
-from app.routers import meta, auth, ingest, chat, webhook, users, integrations, onboarding, billing, calendar, leads
+from app.routers import meta, auth, ingest, chat, users, integrations, onboarding, billing, calendar, leads
 
 # Setup logger
 logging.basicConfig(
@@ -42,8 +42,6 @@ async def lifespan(app: FastAPI):
     if is_production:
         if not settings.JWT_SECRET_KEY.strip() or settings.JWT_SECRET_KEY == "anytimellm_secret_key_change_me_in_production":
             raise RuntimeError("Set a private JWT_SECRET_KEY before starting production.")
-        if settings.WHATSAPP_GATEWAY_TOKEN and len(settings.WHATSAPP_GATEWAY_TOKEN.strip()) < 32:
-            raise RuntimeError("WHATSAPP_GATEWAY_TOKEN must be at least 32 characters.")
 
     # Initialize DB tables on startup (in production, use Alembic migrations, but for developer-first build we create all tables automatically)
     try:
@@ -52,7 +50,7 @@ async def lifespan(app: FastAPI):
             Base.metadata.create_all(bind=conn)
             if engine.dialect.name == "postgresql":
                 # Supabase exposes public tables through its Data API. Only the owner needs access.
-                for table in ("meta_connections", "meta_inbox", "whatsapp_audiences"):
+                for table in ("meta_connections", "meta_inbox"):
                     conn.exec_driver_sql(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
         logger.info("Database tables initialized successfully.")
         
@@ -228,7 +226,6 @@ app.include_router(users.router)
 app.include_router(auth.router)
 app.include_router(ingest.router)
 app.include_router(chat.router)
-app.include_router(webhook.router)
 app.include_router(meta.router)
 app.include_router(integrations.router)
 app.include_router(onboarding.router)
@@ -236,8 +233,7 @@ app.include_router(billing.router)
 app.include_router(calendar.router)
 app.include_router(leads.router)
 
-# Every business's messages come from the one gateway address, so a per-address limit would drop them.
-limiter.exempt(webhook.receive_whatsapp_event)
+limiter.exempt(meta.incoming)
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():

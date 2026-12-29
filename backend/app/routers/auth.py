@@ -678,7 +678,7 @@ async def initiate_new_chat(
         raise HTTPException(status_code=400, detail="Enter the full phone number, including the country code.")
 
     # Send first, so a number that isn't on WhatsApp doesn't leave an empty chat behind.
-    sent = await send_whatsapp_message(business_id, contact, payload.message, verify=True)
+    sent = await send_whatsapp_message(business_id, contact, payload.message)
     conv, is_new = open_whatsapp_conversation(db, business_id, sent["contact"], payload.customer_name or "Customer")
     if is_new:
         pause_ai(conv, "human_initiated")

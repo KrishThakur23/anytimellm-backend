@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
-from tests.support import CUSTOMER, TOKEN, WhatsAppTest
+from tests.support import CUSTOMER, WhatsAppTest
 
 from langchain_core.messages import AIMessage, ToolMessage
 
@@ -122,7 +122,7 @@ class Appointments(FeatureTest):
         )
         self.assertIn("any time from 10:00 AM to 7:15 PM", seen[2])
         self.assertIn("Booked and confirmed: Friday 18 December, 3:00 PM (Asha), until 3:45 PM", seen[4])
-        self.assertEqual(self.gateway.sent[-1]["text"], "See you tomorrow at 3 PM!")
+        self.assertEqual(self.outbox.sent[-1]["text"], "See you tomorrow at 3 PM!")
         self.assertIn("Thursday 17 December 2026, 10:02 AM", self.model.prompts[0])
 
         order, = self.orders()
@@ -221,7 +221,7 @@ class Appointments(FeatureTest):
         self.assertIn("Friday 18 December, 3:00 PM (Asha)", self.model.seen[-1][-3])
         path = f"/api/businesses/{self.business_id}/orders/{order}"
         self.ok("PATCH", path, json={"status": "confirmed"})
-        self.assertIn("Your booking for Friday 18 December, 3:00 PM (Asha) has been confirmed.", self.gateway.sent[-1]["text"])
+        self.assertIn("Your booking for Friday 18 December, 3:00 PM (Asha) has been confirmed.", self.outbox.sent[-1]["text"])
         self.ok("PATCH", path, json={"status": "cancelled"})
         self.book("15:00")
         self.assertIn("already booked", self.ok("PATCH", path, 409, json={"status": "confirmed"})["detail"])
@@ -386,7 +386,7 @@ class LinkSafety(FeatureTest):
 
     def test_a_redirect_into_our_own_network_is_refused(self):
         class Redirect:
-            is_redirect, headers = True, {"location": f"http://127.0.0.1:{self.gateway.server_port}/"}
+            is_redirect, headers = True, {"location": "http://127.0.0.1:8000/"}
             def __enter__(self): return self
             def __exit__(self, *args): pass
 
@@ -412,7 +412,7 @@ class Leads(FeatureTest):
         self.say("I want a bridal set", ("save_lead_tool", {"interest": interest, "value": value}), "Noted!", contact=contact)
 
     def alerts(self):
-        return [(m["to"], m["text"]) for m in self.gateway.sent if m["verify"]]
+        return [(m["to"], m["text"]) for m in self.outbox.sent if m["alert"]]
 
     def test_solo_workspace_captures_without_sending(self):
         for contact_id in self.contacts.values():
@@ -443,10 +443,10 @@ class Leads(FeatureTest):
     def test_priority_and_failed_reply(self):
         self.lead(1000)
         first = self.ok("GET", "/api/leads")["items"][0]
-        self.gateway.failure = (409, "Offline")
+        self.outbox.failure = (409, "Offline")
         self.ok("POST", f"/api/businesses/{self.business_id}/chats/{self.chat().id}/messages",
                 409, json={"content": "Hello"})
-        self.gateway.failure = None
+        self.outbox.failure = None
         self.assertEqual(self.ok("GET", "/api/leads")["items"][0]["status"], "new")
         self.lead(2000, contact="919811111228", interest="Earrings")
         path = "/api/leads?stage=open&sort=follow_up"
@@ -499,7 +499,7 @@ class Leads(FeatureTest):
         self.assertEqual(to, "919000000001")
         self.assertIn(f"https://wa.me/{CUSTOMER}", text)
         self.assertIn("Worth about: ₹2,50,000", text)
-        self.assertEqual(self.gateway.sent[0]["text"], "Noted!", "the customer is answered first")
+        self.assertEqual(self.outbox.sent[0]["text"], "Noted!", "the customer is answered first")
         for i, value in enumerate([5000, None, 199999]):
             self.lead(value, contact=f"91981111122{i}")
         self.assertEqual([to for to, _ in self.alerts()[1:]], ["919000000002", "919000000003", "919000000002"])
@@ -546,11 +546,11 @@ class Leads(FeatureTest):
         TOOLS["save_lead_tool"].invoke({
             "interest": "Ring", "business_id": str(self.business_id), "customer_id": str(customer.id)
         })
-        self.gateway.failure = (504, "WhatsApp didn't confirm the message.", "unconfirmed")
+        self.outbox.failure = (504, "WhatsApp didn't confirm the message.", "unconfirmed")
         asyncio.run(send_alerts())
         lead, = self.ok("GET", "/api/leads")["items"]
         self.assertFalse(lead["is_alert_waiting"])
-        self.gateway.failure = None
+        self.outbox.failure = None
         lead = self.ok("POST", f"/api/leads/{lead['id']}/assign/{self.contacts['Owner']}")
         self.assertEqual((lead["assigned_name"], lead["alert_error"]), ("Owner", None))
         self.assertTrue(lead["alerted_at"])
@@ -611,9 +611,9 @@ class Documents(FeatureTest):
         self.assertEqual((document["summary"], document["is_shared"]), ("Fee structure 2027\nClass 1: 40,000", False))
         self.share(document)
         self.ask_for_fees()
-        sent, = self.gateway.files
+        sent, = self.outbox.files
         self.assertEqual((sent["to"], sent["name"], sent["content"]), (CUSTOMER, "Fees.docx", content))
-        self.assertEqual([c[1].rsplit("/")[-1] for c in self.gateway.calls], ["documents", "messages"])
+        self.assertEqual(self.outbox.calls, ["documents", "messages"])
         self.assertEqual(self.transcript()[1:], [("agent", "[Document] Fees.docx"), ("agent", "Here are our fees.")])
         self.say("Thanks", "Welcome!")
         self.assertEqual(self.model.seen[-1], ["Fees?", "Here are our fees.", "Thanks"])
@@ -624,7 +624,7 @@ class Documents(FeatureTest):
         self.assertNotIn("send_document_tool", self.model.tools)
         seen = self.ask_for_fees()
         self.assertIn("there is no such file", seen[-1])
-        self.assertEqual(self.gateway.files, [])
+        self.assertEqual(self.outbox.files, [])
         url = f"/api/chat/{self.business_id}/documents/{document['id']}"
         self.assertEqual(self.client.get(url).status_code, 404)
 
@@ -632,7 +632,7 @@ class Documents(FeatureTest):
         self.share(self.upload("Fees.docx", word_file("Fees")))
         with patch("app.routers.webhook.send_whatsapp_document", side_effect=self.refuse):
             self.ask_for_fees()
-        self.assertIn("I had trouble sending the file", self.gateway.sent[-1]["text"])
+        self.assertIn("I had trouble sending the file", self.outbox.sent[-1]["text"])
         self.assertEqual(self.chat().ai_pause_reason, "document_failed")
 
     async def refuse(self, *args):

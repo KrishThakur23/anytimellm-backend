@@ -7,7 +7,7 @@ from tests.support import app, settings, TestClient
 class StartupTests(unittest.TestCase):
     def test_production_secrets(self):
         with patch.object(settings, "APP_ENV", "production"):
-            for key, value in (("JWT_SECRET_KEY", ""), ("WHATSAPP_GATEWAY_TOKEN", "short")):
+            for key, value in (("JWT_SECRET_KEY", ""), ("JWT_SECRET_KEY", "anytimellm_secret_key_change_me_in_production")):
                 with self.subTest(key=key), patch.object(settings, key, value):
                     with self.assertRaisesRegex(RuntimeError, key), TestClient(app):
                         pass

@@ -15,12 +15,12 @@ HOOK = "/api/webhooks/meta"
 
 
 class Coexistence(WhatsAppTest):
+    mock_delivery = False
     def setUp(self):
         super().setUp()
         self.enterContext(patch.multiple(settings, META_APP_ID="123", META_CONFIG_ID="456",
             META_WEBHOOK_VERIFY_TOKEN="verify", META_APP_SECRET="secret", META_COEXISTENCE_ENABLED=True,
             META_TOKEN_KEY=Fernet.generate_key().decode()))
-        self.reserve = self.enterContext(patch("app.routers.integrations.reserve"))
         self.graph = self.enterContext(patch("app.services.meta_cloud.graph"))
         self.phone = str(uuid4().int)[:12]
         self.payload = dict(code="temporary", waba_id=self.phone, phone_number_id="1"+self.phone)
@@ -48,7 +48,6 @@ class Coexistence(WhatsAppTest):
         self.assertEqual(result.status_code, 200, result.text)
         self.assertNotIn("private", result.text)
         self.assertNotEqual(self.db.get(MetaConnection, self.business_id).encrypted_token, "private")
-        self.assertEqual(self.api("POST", API+"/connect").status_code, 409)
         self.graph.side_effect = [{"messages": [{"id": "reply"+self.phone}]}]
         self.assertEqual(self.notify(valid=False).status_code, 403)
         self.assertFalse(self.asked)
@@ -72,17 +71,14 @@ class Coexistence(WhatsAppTest):
     def test_wrong_number(self):
         self.payload["phone_number_id"] = "42"
         self.assertEqual(self.connect().status_code, 403)
-        self.reserve.assert_not_called()
 
     def test_non_coexistence(self):
         self.device["is_on_biz_app"] = False
         self.assertEqual(self.connect().status_code, 409)
-        self.reserve.assert_not_called()
 
     def test_subscription_failure(self):
         self.graph.side_effect = [{"access_token":"abc"}, {"data":[self.device]}, GraphError(190)]
         self.assertEqual(self.connect().status_code, 502)
-        self.assertEqual(self.reserve.call_count, 2)
         self.assertIsNone(self.db.get(MetaConnection, self.business_id))
 
     def test_phone_reply_during_ai(self):
@@ -100,7 +96,6 @@ class Coexistence(WhatsAppTest):
         _, self.login = self.make_business()
         self.graph.side_effect = [{"access_token":"other"}, {"data":[self.device]}]
         self.assertEqual(self.connect().status_code, 409)
-        self.reserve.assert_awaited_once()
 
     def test_disabled(self):
         with patch.object(settings, "META_COEXISTENCE_ENABLED", False):
@@ -109,14 +104,10 @@ class Coexistence(WhatsAppTest):
             self.assertEqual(self.notify().status_code, 503)
         self.graph.assert_not_called()
 
-    def test_private_events_never_queued(self):
-        from app.models import MetaInbox
-        self.assertEqual(self.api("PUT", API+"/audience",json={"mode":"test","tester":"+919888777666"}).status_code,200)
-        self.assertEqual(self.connect().status_code,200)
-        with patch("app.routers.meta.drain"):
-            self.notify()
-            self.notify(outgoing=True)
-            self.assertEqual(self.db.query(MetaInbox).count(),0)
-        self.assertFalse(self.asked)
-        self.assertIsNone(self.chat())
-        self.assertEqual(self.api("GET", API+"/audience").json()["mode"], "test")
+    def test_unlinked_workspace_cannot_send(self):
+        import asyncio
+        from app.services.whatsapp import send_whatsapp_message, WhatsAppError
+        self.assertEqual(self.api("GET", API).json(), {"status": "unlinked"})
+        with self.assertRaises(WhatsAppError):
+            asyncio.run(send_whatsapp_message(self.business_id, CUSTOMER, "Hello"))
+        self.graph.assert_not_called()

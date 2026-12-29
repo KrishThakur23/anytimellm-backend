@@ -179,7 +179,7 @@ async def send_alert(db: Session, lead: Lead):
     attempt = lead.alert_attempts
     db.commit() # gives the database connection back during the send
     try:
-        sent = await send_whatsapp_message(business_id, phone, text, verify=True)
+        sent = await send_whatsapp_message(business_id, phone, text)
     except WhatsAppError as e:
         db.refresh(lead)
         if lead.assigned_phone == phone and lead.status not in ("won", "lost"): # it may have been passed on to someone else meanwhile

@@ -71,8 +71,6 @@ def enqueue(db, data):
                     code = (status.get("errors") or [{}])[0].get("code")
                     link.error_code = meta_cloud.GraphError(code).code
             for event in normalize(link.business_id, value, change["field"] == "smb_message_echoes"):
-                if not webhook.accepts_event(db, event):
-                    continue
                 key = webhook.external_id(event)
                 if db.query(Message.id).filter_by(external_message_id=key).first():
                     continue

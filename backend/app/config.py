@@ -10,9 +10,6 @@ class Settings(BaseSettings):
     GEMINI_API_KEY: str = Field(default="")
     OPENAI_API_KEY: str = Field(default="")
     
-    # WhatsApp gateway (whatsapp-gateway/). The token is a shared secret; linking stays off while it is empty.
-    WHATSAPP_GATEWAY_URL: str = Field(default="http://127.0.0.1:3100")
-    WHATSAPP_GATEWAY_TOKEN: str = Field(default="")
     
     # Google Cloud Vision Config
     GOOGLE_VISION_API_KEY: str = Field(default="")

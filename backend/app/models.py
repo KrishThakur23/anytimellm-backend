@@ -72,7 +72,7 @@ class Customer(Base):
     
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
     business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), nullable=False, index=True)
-    phone_number: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True) # digits with country code, '<id>@lid' if WhatsApp hides the number, or any name typed in web chat
+    phone_number: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True) # digits with country code, or any name typed in web chat
     name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     metadata_: Mapped[dict] = mapped_column(JSON, default=dict, server_default='{}')
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
@@ -371,11 +371,3 @@ class MetaInbox(Base):
     created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
     available_at: Mapped[datetime] = mapped_column(default=datetime.utcnow, index=True)
     attempts: Mapped[int] = mapped_column(default=0)
-
-
-class WhatsAppAudience(Base):
-    __tablename__ = "whatsapp_audiences"
-    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), primary_key=True)
-    tester: Mapped[Optional[str]] = mapped_column(String(15))
-    # Ignore delayed provider retries from a previous audience after going live.
-    ignore_through: Mapped[int] = mapped_column(Integer, default=0)

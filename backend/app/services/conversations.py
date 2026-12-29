@@ -92,9 +92,7 @@ async def notify_order_customer(db: Session, order: Order, text: str) -> Optiona
         return "This customer has no phone number on file."
 
     try:
-        # Web chat visitors type their own number, so check it before messaging it.
-        is_known = latest is not None and latest.channel == "whatsapp"
-        sent = await send_whatsapp_message(order.business_id, contact, text, verify=not is_known)
+        sent = await send_whatsapp_message(order.business_id, contact, text)
     except WhatsAppError as e:
         return e.detail
     conversation, _ = open_whatsapp_conversation(db, order.business_id, sent["contact"], order.customer.name)

@@ -1,21 +1,16 @@
-"""Receives WhatsApp messages from the gateway and answers them with the AI agent."""
-import hmac
+"""Receives WhatsApp messages from Meta and answers them with the AI agent."""
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional, Tuple
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
+from fastapi import BackgroundTasks, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.config import settings
-from app.services import meta_cloud
-from app.models import MetaConnection
-from app.database import get_db
 from app.models import Business, Conversation, Document, Message
 from app.services.agent import agent_graph
 from app.services.conversations import (
@@ -25,7 +20,7 @@ from app.services.documents import MARKER, MIME_TYPES, sent_documents
 from app.services.leads import is_lead_contact, record_human_reply, send_alerts
 from app.services.permissions import check_can_use_bot, check_conversation_limit
 from app.services.pubsub import chat_pubsub
-from app.services.whatsapp import accepts_event, WhatsAppError, send_whatsapp_document, send_whatsapp_message
+from app.services.whatsapp import WhatsAppError, send_whatsapp_document, send_whatsapp_message
 
 logger = logging.getLogger(__name__)
 
@@ -42,20 +37,6 @@ LIVE = timedelta(minutes=1)
 DOCUMENT_FAILED = "Sorry, I had trouble sending the file. Someone from our team will get it to you."
 
 
-def require_gateway(authorization: str = Header(default="")):
-    if not settings.WHATSAPP_GATEWAY_TOKEN:
-        raise HTTPException(status_code=503, detail="WhatsApp linking isn't set up on this server.")
-    if not hmac.compare_digest(authorization.encode(), f"Bearer {settings.WHATSAPP_GATEWAY_TOKEN}".encode()):
-        raise HTTPException(status_code=401, detail="Invalid gateway token.")
-
-
-router = APIRouter(
-    prefix="/api/webhooks/whatsapp",
-    tags=["WhatsApp Gateway Events"],
-    dependencies=[Depends(require_gateway)]
-)
-
-
 class WhatsAppEvent(BaseModel):
     business_id: UUID
     message_id: str = Field(min_length=1, max_length=200)
@@ -68,21 +49,7 @@ class WhatsAppEvent(BaseModel):
     owner_wrote_at: Optional[int] = None # when the owner last wrote to this contact from their phone
 
 
-@router.post("/events")
-async def receive_whatsapp_event(event: WhatsAppEvent, background: BackgroundTasks, db: Session = Depends(get_db)):
-    """Handles one WhatsApp message. The gateway retries server errors, so only fail before the message is saved."""
-    if db.get(MetaConnection, event.business_id):
-        raise HTTPException(409, "This workspace is connected through Meta.")
-    ctx = meta_cloud.source.set("qr")
-    try:
-        return await process_event(event, background, db)
-    finally:
-        meta_cloud.source.reset(ctx)
-
-
 async def process_event(event: WhatsAppEvent, background: BackgroundTasks, db: Session):
-    if not accepts_event(db, event):
-        return {"status": "ignored"}
     if not db.get(Business, event.business_id):
         raise HTTPException(status_code=404, detail="Business not found.")
     if db.query(Message.id).filter(Message.external_message_id == external_id(event)).first():
@@ -182,7 +149,7 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent):
     if not save_event(db, conversation, event, sender="customer") or not should_answer:
         return
 
-    # The message is safe now. Failing from here on would only make the gateway send a duplicate.
+    # The message is safe now. Failing from here on would only cause Meta to send a duplicate.
     try:
         reply, documents = await run_in_threadpool(
             ask_agent, messages + [HumanMessage(content=event.text)], business_id, customer_id
