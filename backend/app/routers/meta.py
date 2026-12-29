@@ -1,4 +1,5 @@
 """Meta webhook verification and durable delivery to the existing WhatsApp handlers."""
+import asyncio
 import hashlib
 import hmac
 import json
@@ -7,13 +8,12 @@ import re
 import time
 from datetime import datetime, timedelta
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import get_db, SessionLocal
+from app.database import SessionLocal
 from app.models import MetaConnection, MetaInbox, Message
 from app.routers import webhook
 from app.services import meta_cloud
@@ -53,8 +53,9 @@ def normalize(business_id, value, outgoing):
 
 
 def enqueue(db, data):
+    directions = set()
     if data.get("object") != "whatsapp_business_account":
-        return
+        return directions
     for entry in data.get("entry", []):
         for change in entry.get("changes", []):
             if change.get("field") not in ("messages", "smb_message_echoes"):
@@ -78,13 +79,24 @@ def enqueue(db, data):
                     with db.begin_nested():
                         db.add(MetaInbox(id=key, outgoing=event.direction == "outgoing", generation=link.generation, payload=event.model_dump(mode="json")))
                         db.flush()
+                    directions.add(event.direction == "outgoing")
                 except IntegrityError:
                     if not db.get(MetaInbox, key):
                         raise
 
 
+    return directions
+
+
+def persist(raw):
+    with SessionLocal() as db:
+        directions = enqueue(db, json.loads(raw))
+        db.commit()
+        return directions
+
+
 @router.post("")
-async def incoming(request: Request, background: BackgroundTasks, db: Session = Depends(get_db)):
+async def incoming(request: Request, background: BackgroundTasks):
     if not meta_cloud.ready():
         raise HTTPException(503, "Meta integration disabled.")
     raw = await request.body()
@@ -92,18 +104,31 @@ async def incoming(request: Request, background: BackgroundTasks, db: Session = 
     if not hmac.compare_digest(expected.encode(), request.headers.get("x-hub-signature-256", "").encode()):
         raise HTTPException(403, "Invalid webhook signature.")
     try:
-        enqueue(db, json.loads(raw))
+        directions = await asyncio.to_thread(persist, raw)
     except (KeyError, AttributeError, ValueError, TypeError, OverflowError):
-        db.rollback()
         raise HTTPException(400, "Malformed event.") from None
-    db.commit()
-    background.add_task(drain, True)
-    background.add_task(drain)
+    if directions:
+        background.add_task(dispatch, directions)
     return {"ok": True}
 
 
-# Claim in SQL before processing. A crashed worker's lease expires on its own.
-# Phone replies must pause conversations even while an AI request is running.
+def due_directions():
+    with SessionLocal() as db:
+        rows = db.query(MetaInbox.outgoing).filter(MetaInbox.available_at <= datetime.utcnow()).distinct()
+        return {direction for direction, in rows}
+
+
+async def recover_inbox():
+    if meta_cloud.ready():
+        await dispatch(await asyncio.to_thread(due_directions))
+
+
+async def dispatch(directions):
+    await asyncio.gather(*(drain(direction) for direction in directions))
+
+
+# Only the server event loop touches this set. Separate workers let a phone
+# reply pause the chat while the assistant is still generating its response.
 _draining = set()
 
 
@@ -112,34 +137,43 @@ async def drain(outgoing=False):
         return
     _draining.add(outgoing)
     try:
-        for _ in range(50):
-            with SessionLocal() as db:
-                now = datetime.utcnow()
-                row = db.query(MetaInbox).filter_by(outgoing=outgoing).filter(MetaInbox.available_at <= now).order_by(MetaInbox.created_at).first()
-                if row is None:
-                    return
-                key, generation, payload = row.id, row.generation, row.payload
-                claimed = db.query(MetaInbox).filter(
-                    MetaInbox.id == key, MetaInbox.available_at <= now
-                ).update({"available_at": now + timedelta(minutes=3), "attempts": MetaInbox.attempts + 1},
-                         synchronize_session=False)
-                db.commit()
-                if not claimed:
-                    continue
-                ctx = meta_cloud.source.set(generation)
-                try:
-                    event = webhook.WhatsAppEvent.model_validate(payload)
-                    link = db.get(MetaConnection, event.business_id)
-                    if link and link.active and link.generation == generation:
-                        tasks = BackgroundTasks()
-                        await webhook.process_event(event, tasks, db)
-                        await tasks()
-                    db.query(MetaInbox).filter_by(id=key, generation=generation).delete()
-                    db.commit()
-                except Exception as exc:
-                    db.rollback()
-                    logger.error("Meta inbox processing failed (%s)", type(exc).__name__)
-                finally:
-                    meta_cloud.source.reset(ctx)
+        await asyncio.to_thread(run_batch, outgoing)
     finally:
         _draining.discard(outgoing)
+
+
+def run_batch(outgoing):
+    # Synchronous database calls and their sessions stay on this worker.
+    asyncio.run(process_batch(outgoing))
+
+
+async def process_batch(outgoing):
+    for _ in range(50):
+        with SessionLocal() as db:
+            now = datetime.utcnow()
+            row = db.query(MetaInbox).filter_by(outgoing=outgoing).filter(MetaInbox.available_at <= now).order_by(MetaInbox.created_at).first()
+            if row is None:
+                return
+            key, generation, payload = row.id, row.generation, row.payload
+            claimed = db.query(MetaInbox).filter(
+                MetaInbox.id == key, MetaInbox.generation == generation, MetaInbox.available_at <= now
+            ).update({"available_at": now + timedelta(minutes=3), "attempts": MetaInbox.attempts + 1},
+                     synchronize_session=False)
+            db.commit()
+            if not claimed:
+                continue
+            ctx = meta_cloud.source.set(generation)
+            try:
+                event = webhook.WhatsAppEvent.model_validate(payload)
+                link = db.get(MetaConnection, event.business_id)
+                if link and link.active and link.generation == generation:
+                    tasks = BackgroundTasks()
+                    await webhook.process_event(event, tasks, db)
+                    await tasks()
+                db.query(MetaInbox).filter_by(id=key, generation=generation).delete()
+                db.commit()
+            except Exception as exc:
+                db.rollback()
+                logger.error("Meta inbox processing failed (%s)", type(exc).__name__)
+            finally:
+                meta_cloud.source.reset(ctx)

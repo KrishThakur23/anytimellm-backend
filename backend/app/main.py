@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
@@ -131,14 +132,16 @@ async def lifespan(app: FastAPI):
     from app.services.class_schedule import sync_all
     from app.services.leads import send_alerts
 
+    def scheduled_alerts():
+        asyncio.run(send_alerts())
+
     scheduler = AsyncIOScheduler()
     scheduler.add_job(sweep_expired_subscriptions, 'interval', hours=1)
     scheduler.add_job(generate_daily_usage_snapshots, 'cron', hour=0, minute=5)
     scheduler.add_job(sync_all, 'interval', minutes=15)
-    scheduler.add_job(send_alerts, 'interval', minutes=1)
+    scheduler.add_job(scheduled_alerts, 'interval', minutes=1)
     if settings.META_COEXISTENCE_ENABLED:
-        scheduler.add_job(meta.drain, "interval", seconds=10, args=[True])
-        scheduler.add_job(meta.drain, "interval", seconds=10)
+        scheduler.add_job(meta.recover_inbox, "interval", seconds=10, coalesce=True, misfire_grace_time=10)
     scheduler.start()
     logger.info("Background jobs started successfully.")
     try:
@@ -206,7 +209,8 @@ async def security_and_logging_middleware(request: Request, call_next):
         response = await call_next(request)
         process_time = (time.time() - start_time) * 1000
         if process_time > 2000:
-            logger.warning("Slow %s request (%d ms)", method, process_time)
+            route = request.scope.get("route")
+            logger.warning("Slow %s %s (%d ms)", method, getattr(route, "path", "unmatched"), process_time)
     except Exception as e:
         process_time = (time.time() - start_time) * 1000
         logger.error(f"<<< [REQUEST ERROR] {method} {path} -> {e} ({process_time:.2f}ms)\n", exc_info=True)
