@@ -52,7 +52,7 @@ async def lifespan(app: FastAPI):
             Base.metadata.create_all(bind=conn)
             if engine.dialect.name == "postgresql":
                 # Supabase exposes public tables through its Data API. Only the owner needs access.
-                for table in ("meta_connections", "meta_inbox"):
+                for table in ("meta_connections", "meta_inbox", "whatsapp_audiences"):
                     conn.exec_driver_sql(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
         logger.info("Database tables initialized successfully.")
         

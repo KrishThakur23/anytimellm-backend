@@ -108,3 +108,15 @@ class Coexistence(WhatsAppTest):
             self.assertEqual(self.connect().status_code, 503)
             self.assertEqual(self.notify().status_code, 503)
         self.graph.assert_not_called()
+
+    def test_private_events_never_queued(self):
+        from app.models import MetaInbox
+        self.assertEqual(self.api("PUT", API+"/audience",json={"mode":"test","tester":"+919888777666"}).status_code,200)
+        self.assertEqual(self.connect().status_code,200)
+        with patch("app.routers.meta.drain"):
+            self.notify()
+            self.notify(outgoing=True)
+            self.assertEqual(self.db.query(MetaInbox).count(),0)
+        self.assertFalse(self.asked)
+        self.assertIsNone(self.chat())
+        self.assertEqual(self.api("GET", API+"/audience").json()["mode"], "test")

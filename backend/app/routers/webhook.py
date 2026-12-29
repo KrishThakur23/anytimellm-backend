@@ -25,7 +25,7 @@ from app.services.documents import MARKER, MIME_TYPES, sent_documents
 from app.services.leads import is_lead_contact, record_human_reply, send_alerts
 from app.services.permissions import check_can_use_bot, check_conversation_limit
 from app.services.pubsub import chat_pubsub
-from app.services.whatsapp import WhatsAppError, send_whatsapp_document, send_whatsapp_message
+from app.services.whatsapp import accepts_event, WhatsAppError, send_whatsapp_document, send_whatsapp_message
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +81,8 @@ async def receive_whatsapp_event(event: WhatsAppEvent, background: BackgroundTas
 
 
 async def process_event(event: WhatsAppEvent, background: BackgroundTasks, db: Session):
+    if not accepts_event(db, event):
+        return {"status": "ignored"}
     if not db.get(Business, event.business_id):
         raise HTTPException(status_code=404, detail="Business not found.")
     if db.query(Message.id).filter(Message.external_message_id == external_id(event)).first():

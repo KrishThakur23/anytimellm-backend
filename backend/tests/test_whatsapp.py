@@ -273,3 +273,43 @@ class OutgoingMessages(WhatsAppTest):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAudience(WhatsAppTest):
+    path = "/api/integrations/whatsapp/audience"
+
+    def test_private_messages_and_echoes_are_ignored(self):
+        result = self.api("PUT", self.path, json={"mode":"test","tester":"+"+CUSTOMER})
+        self.assertEqual(result.status_code, 200, result.text)
+        for contact in ("919812345678", "123456789@lid"):
+            for direction in ("incoming", "outgoing"):
+                self.assertEqual(self.event(contact=contact, direction=direction).json()["status"], "ignored")
+            self.assertIsNone(self.chat(contact))
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.gateway.sent, [])
+        self.event()
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.gateway.sent[0]["to"], CUSTOMER)
+        self.assertEqual(self.api("PUT",self.path,json={"mode":"live"}).status_code,422)
+        self.assertEqual(self.api("GET",self.path).json()["mode"],"test")
+        self.api("PUT",self.path,json={"mode":"live","confirm_live":True})
+        self.assertEqual(self.event(contact="919812345678",ago=60).json()["status"],"ignored")
+
+    def test_manual_sends_and_files(self):
+        import asyncio
+        from app.services import whatsapp
+        self.api("PUT", self.path, json={"mode":"test","tester":"+"+CUSTOMER})
+        for send in [whatsapp.send_whatsapp_message(self.business_id,"919812345678","Hello"),
+                     whatsapp.send_whatsapp_document(self.business_id,"919812345678","sample.pdf","application/pdf",b"test")]:
+            with self.assertRaises(whatsapp.WhatsAppError) as error:
+                asyncio.run(send)
+            self.assertEqual(error.exception.status_code,403)
+        self.assertFalse(self.gateway.calls)
+
+    def test_owner_and_validation(self):
+        from app.models import User
+        for invalid in ("123", "+123@lid", "", None):
+            self.assertEqual(self.api("PUT",self.path,json={"mode":"test","tester":invalid}).status_code,422)
+        self.db.query(User).filter_by(business_id=self.business_id).update({"role":"member"})
+        self.db.commit()
+        self.assertEqual(self.api("PUT",self.path,json={"mode":"test","tester":"+"+CUSTOMER}).status_code,403)

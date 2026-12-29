@@ -1,3 +1,4 @@
+import time
 from datetime import datetime, timedelta
 from typing import Literal, Optional
 
@@ -7,7 +8,7 @@ from fastapi import HTTPException, Request
 from sqlalchemy.exc import IntegrityError
 from app.rate_limits import limiter
 from app.config import settings
-from app.models import MetaConnection, MetaInbox
+from app.models import MetaConnection, MetaInbox, WhatsAppAudience
 from app.services import meta_cloud
 from sqlalchemy.orm import Session
 
@@ -151,3 +152,38 @@ async def finish_meta(request: Request, payload: MetaSignup, current_user: User 
         db.commit()
         raise
     return meta_cloud.status(db.get(MetaConnection, business_id))
+
+
+class AudienceChoice(BaseModel):
+    mode: Literal["test", "live"]
+    tester: Optional[str] = Field(default=None, pattern=r"^\+[1-9][0-9]{6,14}$")
+    confirm_live: bool = False
+
+
+@router.get("/audience")
+def audience(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rule = db.get(WhatsAppAudience, current_user.business_id)
+    tester = rule.tester if rule else None
+    can_edit = current_user.role == "owner"
+    return {"mode": "test" if tester else "live", "canEdit": can_edit,
+            "tester": "+" + tester if tester and can_edit else None}
+
+
+@router.put("/audience")
+def change_audience(payload: AudienceChoice, current_user: User = Depends(get_current_user),
+                    db: Session = Depends(get_db)):
+    owner(current_user)
+    if payload.mode == "test" and not payload.tester:
+        raise HTTPException(422, "Enter the tester's WhatsApp number with its country code.")
+    if payload.mode == "live" and (not payload.confirm_live or payload.tester):
+        raise HTTPException(422, "Confirm that all customers can receive replies.")
+    rule = db.get(WhatsAppAudience, current_user.business_id, with_for_update=True)
+    if not rule:
+        rule = WhatsAppAudience(business_id=current_user.business_id)
+        db.add(rule)
+    tester = payload.tester[1:] if payload.mode == "test" else None
+    if rule.tester and rule.tester != tester:
+        rule.ignore_through = int(time.time())
+    rule.tester = tester
+    db.commit()
+    return audience(current_user, db)

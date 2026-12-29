@@ -10,6 +10,8 @@ from fastapi import HTTPException
 
 from app.config import settings
 from app.services import meta_cloud
+from app.database import SessionLocal
+from app.models import WhatsAppAudience
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +47,24 @@ async def unlink(business_id: UUID) -> dict:
     return await _call("DELETE", business_id)
 
 
+def accepts_event(db, event):
+    rule = db.get(WhatsAppAudience, event.business_id)
+    return rule is None or (
+        event.sent_at > rule.ignore_through and
+        (rule.tester is None or event.contact == rule.tester)
+    )
+
+
+def restrict_recipient(business_id, to):
+    with SessionLocal() as db:
+        rule = db.get(WhatsAppAudience, business_id)
+        if rule is None or rule.tester is None:
+            return False
+        if to != rule.tester:
+            raise WhatsAppError(403, "Test mode only allows messages to the selected tester.", "test_mode")
+        return True
+
+
 async def _cloud_send(business_id, to, **kwargs):
     link = meta_cloud.connection(business_id)
     origin = meta_cloud.source.get()
@@ -62,6 +82,9 @@ async def send_whatsapp_message(business_id: UUID, to: str, text: str, verify: b
     Sends `text` and returns {"id", "contact"} once WhatsApp has accepted it. Raises WhatsAppError otherwise.
     Set `verify` for numbers a person typed, to check that they are on WhatsApp first.
     """
+    if restrict_recipient(business_id, to):
+        # Gateway lookups may rewrite a number. Test mode always uses the exact recipient.
+        verify = False
     cloud = await _cloud_send(business_id, to, text=text)
     if cloud:
         return cloud
@@ -70,6 +93,7 @@ async def send_whatsapp_message(business_id: UUID, to: str, text: str, verify: b
 
 async def send_whatsapp_document(business_id: UUID, to: str, name: str, mime_type: str, content: bytes) -> dict:
     """Like send_whatsapp_message, for a file. The details go in headers because addresses end up in logs."""
+    restrict_recipient(business_id, to)
     cloud = await _cloud_send(business_id, to, document=(name, mime_type, content))
     if cloud:
         return cloud
