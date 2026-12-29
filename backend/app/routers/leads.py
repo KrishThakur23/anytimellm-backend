@@ -207,8 +207,9 @@ async def assign_lead(
     ).first()
     if not contact:
         raise HTTPException(404, "This person is no longer on the list.")
+    business_id = user.business_id
     assign(db, lead, contact)
     db.commit()
-    await send_alerts(user.business_id)
+    await send_alerts(business_id)
     db.refresh(lead)
     return describe(lead)

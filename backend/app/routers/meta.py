@@ -10,10 +10,12 @@ from datetime import datetime, timedelta
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import PlainTextResponse
+from sqlalchemy import tuple_
+from sqlalchemy.orm import aliased
 from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
-from app.database import SessionLocal
+from app.database import SessionLocal, engine
 from app.models import MetaConnection, MetaInbox, Message
 from app.routers import webhook
 from app.services import meta_cloud
@@ -124,7 +126,10 @@ async def recover_inbox():
 
 
 async def dispatch(directions):
-    await asyncio.gather(*(drain(direction) for direction in directions))
+    capacity = settings.DB_POOL_SIZE + settings.DB_MAX_OVERFLOW
+    workers = min(settings.WHATSAPP_WORKERS, max(1, capacity - 1)) if engine.dialect.name == "postgresql" else 1
+    await asyncio.gather(*(drain(direction, slot) for direction in directions
+                           for slot in range(1 if direction else workers)))
 
 
 # Only the server event loop touches this set. Separate workers let a phone
@@ -132,14 +137,15 @@ async def dispatch(directions):
 _draining = set()
 
 
-async def drain(outgoing=False):
-    if outgoing in _draining or not meta_cloud.ready():
+async def drain(outgoing=False, slot=0):
+    worker = (outgoing, slot)
+    if worker in _draining or not meta_cloud.ready():
         return
-    _draining.add(outgoing)
+    _draining.add(worker)
     try:
         await asyncio.to_thread(run_batch, outgoing)
     finally:
-        _draining.discard(outgoing)
+        _draining.discard(worker)
 
 
 def run_batch(outgoing):
@@ -147,11 +153,27 @@ def run_batch(outgoing):
     asyncio.run(process_batch(outgoing))
 
 
+def next_event(db, outgoing, now):
+    # Include leased predecessors so a second worker cannot overtake a chat.
+    # Phone replies use a separate lane so they can interrupt AI generation.
+    older = aliased(MetaInbox)
+    predecessor = db.query(older.id).filter(
+        older.generation == MetaInbox.generation,
+        older.outgoing == MetaInbox.outgoing,
+        older.payload["contact"].as_string() == MetaInbox.payload["contact"].as_string(),
+        tuple_(older.created_at, older.id) < tuple_(MetaInbox.created_at, MetaInbox.id),
+    ).exists()
+    return (db.query(MetaInbox)
+            .filter(MetaInbox.outgoing == outgoing, MetaInbox.available_at <= now, ~predecessor)
+            .order_by(MetaInbox.created_at, MetaInbox.id)
+            .with_for_update(skip_locked=True).first())
+
+
 async def process_batch(outgoing):
     for _ in range(50):
         with SessionLocal() as db:
             now = datetime.utcnow()
-            row = db.query(MetaInbox).filter_by(outgoing=outgoing).filter(MetaInbox.available_at <= now).order_by(MetaInbox.created_at).first()
+            row = next_event(db, outgoing, now)
             if row is None:
                 return
             key, generation, payload = row.id, row.generation, row.payload

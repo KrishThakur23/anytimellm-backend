@@ -229,6 +229,7 @@ async def crawl_website_url(
     if not biz:
         raise HTTPException(status_code=404, detail="Business not found.")
         
+    db.rollback()
     if not await run_in_threadpool(is_ssrf_safe_url, url):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

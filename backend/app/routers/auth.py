@@ -573,6 +573,7 @@ async def send_manual_chat_reply(
         raise HTTPException(status_code=400, detail="Customer phone number not configured.")
 
     # Send first: a reply that didn't go out must not look delivered in the dashboard.
+    db.rollback()  # End read-only transaction before waiting for Meta.
     sent = await send_whatsapp_message(business_id, contact, payload.content)
     record_human_reply(db, conv)
     pause_ai(conv, "human_takeover")
@@ -658,6 +659,7 @@ async def initiate_new_chat(
         raise HTTPException(status_code=400, detail="Enter the full phone number, including the country code.")
 
     # Send first, so a number that isn't on WhatsApp doesn't leave an empty chat behind.
+    db.rollback()  # End read-only transaction before waiting for Meta.
     sent = await send_whatsapp_message(business_id, contact, payload.message)
     conv, is_new = open_whatsapp_conversation(db, business_id, sent["contact"], payload.customer_name or "Customer")
     if is_new:

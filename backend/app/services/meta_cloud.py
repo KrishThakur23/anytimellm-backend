@@ -1,4 +1,7 @@
 """Cloud API transport. Never put access tokens or signup codes in request URLs."""
+import asyncio
+import logging
+from sqlalchemy.exc import SQLAlchemyError
 import re
 from contextvars import ContextVar
 from uuid import UUID
@@ -104,6 +107,14 @@ def record_error(generation, code):
         db.commit()
 
 
+async def save_diagnostic(generation, code):
+    # A failed status update must not turn an accepted send into a failed send.
+    try:
+        await asyncio.to_thread(record_error, generation, code)
+    except SQLAlchemyError:
+        logging.getLogger(__name__).warning("Could not update WhatsApp connection status")
+
+
 async def send(link, to, text=None, document=None):
     if not ready() or not link.active:
         raise GraphError(None)
@@ -130,10 +141,10 @@ async def send(link, to, text=None, document=None):
         if not sent:
             raise GraphError(None)
     except GraphError as error:
-        record_error(link.generation, error.code)
+        await save_diagnostic(link.generation, error.code)
         raise
     if link.error_code:
-        record_error(link.generation, None)
+        await save_diagnostic(link.generation, None)
     return {"id": sent, "contact": to}
 
 

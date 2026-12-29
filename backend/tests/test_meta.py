@@ -147,6 +147,38 @@ class Coexistence(WhatsAppTest):
         self.assertEqual(len(self.transcript()), 2)
         self.assertEqual(self.graph.call_count, 4)
 
+    def test_parallel_customers_and_per_chat_order(self):
+        from threading import Barrier
+        from datetime import timedelta
+        from tests.support import engine
+        if engine.dialect.name != "postgresql" or settings.WHATSAPP_WORKERS < 2:
+            self.skipTest("Requires PostgreSQL worker concurrency")
+        self.assertEqual(self.connect().status_code, 200)
+        link = self.db.get(MetaConnection, self.business_id)
+        now = datetime.utcnow()
+        for index, (contact, text) in enumerate([(CUSTOMER, "first"), (CUSTOMER, "second"),
+                                                 ("919811111112", "other")]):
+            event = webhook.WhatsAppEvent(business_id=self.business_id, contact=contact,
+                    direction="incoming", sent_at=int(time.time()), text=text, message_id=text)
+            self.db.add(MetaInbox(id=webhook.external_id(event), generation=link.generation,
+                outgoing=False, created_at=now+timedelta(milliseconds=index), payload=event.model_dump(mode="json")))
+        self.db.commit()
+        overlap = Barrier(2, timeout=8)
+
+        def answer(state):
+            text = state["messages"][-1].content
+            if text != "second":
+                overlap.wait()
+            return self.answer(state)
+
+        self.ai.invoke.side_effect = answer
+        self.graph.side_effect = [{"messages": [{"id": str(uuid4())}]} for _ in range(3)]
+        asyncio.run(meta.dispatch({False}))
+        self.assertEqual(len(self.asked), 3)
+        self.assertEqual(self.asked[-1][0], "first")
+        self.assertEqual(self.asked[-1][-1], "second")
+        self.assertEqual([s for s, _ in self.transcript()], ["customer", "agent", "customer", "agent"])
+
     def test_delivery(self):
         self.assertEqual(self.client.get(HOOK+"?hub.mode=subscribe&hub.verify_token=verify&hub.challenge=42").text,"42")
         result = self.connect()

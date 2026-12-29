@@ -208,6 +208,7 @@ async def chat_onboarding(
     # Add new user message
     messages.append(HumanMessage(content=payload.message))
 
+    db.rollback()  # Release the checkout while waiting for model providers.
     # Invoke LLM with resilient model fallback chain
     gemini_reply = ""
     extracted = {}

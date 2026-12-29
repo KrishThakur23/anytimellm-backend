@@ -20,15 +20,15 @@ def check_subscription_expiry(db: Session, business_id: UUID) -> Subscription:
     now = datetime.now(timezone.utc)
     
     if not sub:
-        sub = Subscription(
-            business_id=business_id,
-            plan_type="STARTER",
-            status="active"
-        )
-        db.add(sub)
+        # First messages from different customers can initialize the same workspace.
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+        insert = pg_insert if db.get_bind().dialect.name == "postgresql" else sqlite_insert
+        db.execute(insert(Subscription).values(
+            business_id=business_id, plan_type="STARTER", status="active"
+        ).on_conflict_do_nothing(index_elements=[Subscription.business_id]))
         db.commit()
-        db.refresh(sub)
-        return sub
+        sub = db.query(Subscription).filter_by(business_id=business_id).one()
 
     if sub.status == "past_due" and sub.updated_at:
         # Check if 24-hour grace period has passed

@@ -1,4 +1,5 @@
 """WhatsApp Cloud API delivery for messages, documents and notifications."""
+import asyncio
 import re
 from typing import Optional
 from uuid import UUID
@@ -23,7 +24,7 @@ def whatsapp_contact(value: Optional[str]) -> Optional[str]:
 
 
 async def _cloud_send(business_id: UUID, to: str, **kwargs):
-    link = meta_cloud.connection(business_id)
+    link = await asyncio.to_thread(meta_cloud.connection, business_id)
     if not link or not link.active:
         raise WhatsAppError(409, "Connect WhatsApp with Meta before sending messages.", "not_linked")
     origin = meta_cloud.source.get()

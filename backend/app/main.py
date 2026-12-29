@@ -3,6 +3,7 @@ import asyncio
 import logging
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from app.rate_limits import limiter
@@ -155,6 +156,13 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+@app.exception_handler(PoolTimeout)
+async def busy_database(request: Request, exc: PoolTimeout):
+    logger.warning("Database pool checkout timed out")
+    return JSONResponse(status_code=503, headers={"Retry-After": "3"},
+                        content={"detail": "Server busy. Check the current status before retrying."})
+
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)

@@ -4,6 +4,10 @@ from pydantic import Field
 class Settings(BaseSettings):
     APP_ENV: str = "development"
     ALLOWED_ORIGINS: str = "http://localhost:3000"
+    DB_POOL_SIZE: int = Field(default=6, ge=1, le=100)
+    DB_MAX_OVERFLOW: int = Field(default=2, ge=0, le=100)
+    DB_POOL_TIMEOUT: float = Field(default=3, gt=0, le=30)
+    WHATSAPP_WORKERS: int = Field(default=3, ge=1, le=12)
     DATABASE_URL: str = Field(default="postgresql://postgres:postgrespassword@localhost:5432/anytimellm")
     PINECONE_API_KEY: str = Field(default="")
     PINECONE_INDEX_NAME: str = Field(default="anytimellm")

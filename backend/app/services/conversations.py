@@ -91,10 +91,12 @@ async def notify_order_customer(db: Session, order: Order, text: str) -> Optiona
     if not contact:
         return "This customer has no phone number on file."
 
+    business_id, customer_name = order.business_id, order.customer.name
+    db.rollback()  # The new order status is already committed.
     try:
-        sent = await send_whatsapp_message(order.business_id, contact, text)
+        sent = await send_whatsapp_message(business_id, contact, text)
     except WhatsAppError as e:
         return e.detail
-    conversation, _ = open_whatsapp_conversation(db, order.business_id, sent["contact"], order.customer.name)
+    conversation, _ = open_whatsapp_conversation(db, business_id, sent["contact"], customer_name)
     add_agent_message(db, conversation, text, sent["id"])
     return None
