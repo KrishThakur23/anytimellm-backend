@@ -88,7 +88,11 @@ def save_event(db: Session, conversation: Conversation, event: WhatsAppEvent, se
         db.commit()
     except IntegrityError:
         db.rollback()
-        return False
+        # Only a concurrent insert of this exact event is safe to acknowledge.
+        # Let the inbox worker retry all other failed transactions.
+        if db.query(Message.id).filter_by(external_message_id=external_id(event)).first():
+            return False
+        raise
     chat_pubsub.publish(str(event.business_id), "refresh")
     return True
 

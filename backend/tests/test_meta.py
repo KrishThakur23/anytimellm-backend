@@ -1,4 +1,6 @@
+import asyncio
 import hmac
+from datetime import datetime
 import json
 import time
 from unittest.mock import patch
@@ -6,8 +8,12 @@ from uuid import uuid4
 
 from cryptography.fernet import Fernet
 
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
 from tests.support import WhatsAppTest, CUSTOMER, settings
-from app.models import MetaConnection, User
+from app.models import MetaConnection, MetaInbox, Message, User
+from app.routers import meta
 from app.services.meta_cloud import GraphError
 
 API = "/api/integrations/whatsapp"
@@ -41,6 +47,32 @@ class Coexistence(WhatsAppTest):
             {"id": self.phone, "changes": [{"field": field, "value": value}]}]}).encode()
         signature = hmac.digest(b"secret", raw, "sha256").hex() if valid else "bad"
         return self.client.post(HOOK, content=raw, headers={"X-Hub-Signature-256": "sha256="+signature})
+
+    def test_failed_message_write_is_retried_once(self):
+        self.assertEqual(self.connect().status_code, 200)
+        commit = Session.commit
+
+        def fail_message_write(session):
+            if any(isinstance(row, Message) for row in session.new):
+                raise IntegrityError("insert", {}, Exception("constraint failure"))
+            return commit(session)
+
+        key = f"{self.business_id}:wamid.messages{self.phone}"
+        with patch.object(Session, "commit", fail_message_write):
+            self.assertEqual(self.notify().status_code, 200)
+        pending = self.db.get(MetaInbox, key)
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending.attempts, 1)
+        self.assertFalse(self.asked)
+        pending.available_at = datetime.utcnow()
+        self.db.commit()
+        self.graph.side_effect = [{"messages": [{"id": "retry"+self.phone}]}]
+        asyncio.run(meta.process_batch(False))
+        self.db.expire_all()
+        self.assertIsNone(self.db.get(MetaInbox, key))
+        self.assertEqual(self.notify().status_code, 200)
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(len(self.transcript()), 2)
 
     def test_delivery(self):
         self.assertEqual(self.client.get(HOOK+"?hub.mode=subscribe&hub.verify_token=verify&hub.challenge=42").text,"42")
