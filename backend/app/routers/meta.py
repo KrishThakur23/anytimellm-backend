@@ -155,8 +155,10 @@ async def process_batch(outgoing):
             if row is None:
                 return
             key, generation, payload = row.id, row.generation, row.payload
+            attempt = row.attempts + 1
             claimed = db.query(MetaInbox).filter(
-                MetaInbox.id == key, MetaInbox.generation == generation, MetaInbox.available_at <= now
+                MetaInbox.id == key, MetaInbox.generation == generation, MetaInbox.attempts == attempt - 1,
+                MetaInbox.available_at <= now
             ).update({"available_at": now + timedelta(minutes=3), "attempts": MetaInbox.attempts + 1},
                      synchronize_session=False)
             db.commit()
@@ -167,10 +169,12 @@ async def process_batch(outgoing):
                 event = webhook.WhatsAppEvent.model_validate(payload)
                 link = db.get(MetaConnection, event.business_id)
                 if link and link.active and link.generation == generation:
+                    db.info["inbox_claim"] = (key, generation, attempt)
+                    db.info["reply_stage"] = payload.get("_reply_stage")
                     tasks = BackgroundTasks()
                     await webhook.process_event(event, tasks, db)
                     await tasks()
-                db.query(MetaInbox).filter_by(id=key, generation=generation).delete()
+                db.query(MetaInbox).filter_by(id=key, generation=generation, attempts=attempt).delete()
                 db.commit()
             except Exception as exc:
                 db.rollback()

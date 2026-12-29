@@ -1,8 +1,8 @@
 import asyncio
 import hmac
-from datetime import datetime
 import json
 import time
+from datetime import datetime
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from tests.support import WhatsAppTest, CUSTOMER, settings
 from app.models import MetaConnection, MetaInbox, Message, User
-from app.routers import meta
+from app.routers import meta, webhook
 from app.services.meta_cloud import GraphError
 
 API = "/api/integrations/whatsapp"
@@ -23,6 +23,8 @@ HOOK = "/api/webhooks/meta"
 class Coexistence(WhatsAppTest):
     mock_delivery = False
     def setUp(self):
+        from app.rate_limits import limiter
+        limiter.reset()
         super().setUp()
         self.enterContext(patch.multiple(settings, META_APP_ID="123", META_CONFIG_ID="456",
             META_WEBHOOK_VERIFY_TOKEN="verify", META_APP_SECRET="secret", META_COEXISTENCE_ENABLED=True,
@@ -73,6 +75,77 @@ class Coexistence(WhatsAppTest):
         self.assertEqual(self.notify().status_code, 200)
         self.assertEqual(len(self.asked), 1)
         self.assertEqual(len(self.transcript()), 2)
+
+    def recover_now(self):
+        key = f"{self.business_id}:wamid.messages{self.phone}"
+        pending = self.db.get(MetaInbox, key)
+        self.assertIsNotNone(pending)
+        pending.available_at = datetime.utcnow()
+        self.db.commit()
+        asyncio.run(meta.process_batch(False))
+        self.db.expire_all()
+        self.assertIsNone(self.db.get(MetaInbox, key))
+
+    def test_restart_before_agent_resumes_once(self):
+        self.assertEqual(self.connect().status_code, 200)
+        checkpoint = webhook.checkpoint
+
+        def stop(db, event, stage):
+            if stage == "working":
+                raise RuntimeError("restart")
+            checkpoint(db, event, stage)
+
+        with patch.object(webhook, "checkpoint", stop):
+            self.notify()
+        self.assertEqual(self.transcript(), [("customer", "Hi")])
+        self.graph.side_effect = [{"messages": [{"id": "recovered"+self.phone}]}]
+        self.recover_now()
+        self.notify()
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(len(self.transcript()), 2)
+        self.assertFalse(self.chat().is_ai_paused)
+
+    def test_reclaimed_worker_cannot_send_or_delete_new_claim(self):
+        self.assertEqual(self.connect().status_code, 200)
+        key = f"{self.business_id}:wamid.messages{self.phone}"
+
+        def reclaim(state):
+            row = self.db.get(MetaInbox, key)
+            row.attempts += 1
+            self.db.commit()
+            return self.answer(state)
+
+        self.ai.invoke.side_effect = reclaim
+        self.notify()
+        self.assertEqual(self.graph.call_count, 3)
+        self.assertEqual(self.db.get(MetaInbox, key).attempts, 2)
+        self.recover_now()
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.graph.call_count, 3)
+        self.assertEqual(self.chat().ai_pause_reason, "reply_unconfirmed")
+
+    def test_restart_after_send_never_replays_agent(self):
+        self.assertEqual(self.connect().status_code, 200)
+        self.graph.side_effect = [{"messages": [{"id": "uncertain"+self.phone}]}]
+        with patch.object(webhook, "add_agent_message", side_effect=RuntimeError("write failed")), \
+                patch.object(webhook, "needs_review", side_effect=RuntimeError("db offline")):
+            self.notify()
+        self.assertEqual(self.graph.call_count, 4)
+        self.recover_now()
+        self.notify()
+        self.assertEqual(self.graph.call_count, 4)
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.chat().ai_pause_reason, "reply_unconfirmed")
+
+    def test_restart_after_saved_reply_does_not_pause(self):
+        self.assertEqual(self.connect().status_code, 200)
+        self.graph.side_effect = [{"messages": [{"id": "confirmed"+self.phone}]}]
+        with patch.object(webhook, "send_alerts", side_effect=RuntimeError("restart")):
+            self.notify()
+        self.recover_now()
+        self.assertFalse(self.chat().is_ai_paused)
+        self.assertEqual(len(self.transcript()), 2)
+        self.assertEqual(self.graph.call_count, 4)
 
     def test_delivery(self):
         self.assertEqual(self.client.get(HOOK+"?hub.mode=subscribe&hub.verify_token=verify&hub.challenge=42").text,"42")

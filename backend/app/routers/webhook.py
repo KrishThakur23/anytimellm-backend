@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Business, Conversation, Document, Message
+from app.models import Business, Conversation, Document, Message, MetaInbox
 from app.services.agent import agent_graph
 from app.services.conversations import (
     add_agent_message, find_whatsapp_conversation, open_whatsapp_conversation, pause_ai, resume_ai
@@ -49,16 +49,46 @@ class WhatsAppEvent(BaseModel):
     owner_wrote_at: Optional[int] = None # when the owner last wrote to this contact from their phone
 
 
+def checkpoint(db, event, stage):
+    """Persist with the caller's transaction. A reclaimed worker cannot advance the queue."""
+    claim = db.info.get("inbox_claim")
+    if not claim:
+        return
+    key, generation, attempt = claim
+    payload = dict(event.model_dump(mode="json"), _reply_stage=stage)
+    updated = db.query(MetaInbox).filter_by(id=key, generation=generation, attempts=attempt).update(
+        {"payload": payload, "available_at": datetime.utcnow() + timedelta(minutes=3)},
+        synchronize_session=False,
+    )
+    if not updated:
+        raise RuntimeError("Inbox claim expired")
+
+
+def needs_review(db, conversation, reason):
+    db.refresh(conversation)
+    if not conversation.is_ai_paused:
+        business = str(conversation.business_id)
+        pause_ai(conversation, reason)
+        db.commit()
+        chat_pubsub.publish(business, "refresh")
+
+
 async def process_event(event: WhatsAppEvent, background: BackgroundTasks, db: Session):
     if not db.get(Business, event.business_id):
         raise HTTPException(status_code=404, detail="Business not found.")
-    if db.query(Message.id).filter(Message.external_message_id == external_id(event)).first():
-        return {"status": "duplicate"}
+    saved = db.query(Message).filter_by(external_message_id=external_id(event)).first()
+    if saved:
+        stage = db.info.get("reply_stage")
+        if stage == "working":
+            # Agent tools and Meta sends may already have run. Never repeat them blindly.
+            needs_review(db, saved.conversation, "reply_unconfirmed")
+        if stage != "pending":
+            return {"status": "duplicate"}
 
     if event.direction == "outgoing":
         record_phone_reply(db, event)
     else:
-        await handle_customer_message(db, event)
+        await handle_customer_message(db, event, saved)
         background.add_task(send_alerts, event.business_id) # afterwards, so that it doesn't hold up the chat
     return {"status": "ok"}
 
@@ -113,11 +143,16 @@ def record_phone_reply(db: Session, event: WhatsAppEvent):
     save_event(db, conversation, event, sender="agent")
 
 
-async def handle_customer_message(db: Session, event: WhatsAppEvent):
+async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None):
     business_id = event.business_id
     now = datetime.utcnow()
 
-    conversation, is_new = open_whatsapp_conversation(db, business_id, event.contact, event.contact_name)
+    if saved:
+        conversation, is_new = saved.conversation, False
+        if conversation.status != "active":
+            return
+    else:
+        conversation, is_new = open_whatsapp_conversation(db, business_id, event.contact, event.contact_name)
     conversation_id, customer_id = conversation.id, conversation.customer_id
 
     if is_new and event.owner_wrote_at:
@@ -127,11 +162,18 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent):
         resume_ai(conversation)
 
     recent = db.query(Message).filter(Message.conversation_id == conversation_id)
+    if saved:
+        newer = recent.filter(Message.created_at > saved.created_at)
+        if newer.first():
+            if not newer.filter(Message.sender == "agent").first():
+                needs_review(db, conversation, "reply_failed")
+            return
+        recent = recent.filter(Message.id != saved.id)
     history = recent.order_by(Message.created_at.desc()).limit(HISTORY_LENGTH).all()[::-1]
     messages = [
         HumanMessage(content=m.content) if m.sender == "customer" else AIMessage(content=m.content)
         # The AI would start writing these lines itself instead of sending files.
-        for m in history if not m.content.startswith(MARKER)
+        for m in history if not m.content.startswith((MARKER, "[Delivery not confirmed]"))
     ]
 
     if not conversation.is_ai_paused:
@@ -149,34 +191,60 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent):
         and check_can_use_bot(db, business_id)
         and check_conversation_limit(db, business_id)
     )
-    # Saving last also hands the database connection back before the slow AI call.
-    if not save_event(db, conversation, event, sender="customer") or not should_answer:
+    if not saved:
+        if should_answer:
+            checkpoint(db, event, "pending")
+        if not save_event(db, conversation, event, sender="customer"):
+            return
+    if not should_answer:
+        if saved and not conversation.is_ai_paused:
+            needs_review(db, conversation, "reply_failed")
         return
 
-    # The message is safe now. Failing from here on would only cause Meta to send a duplicate.
+    # A restart before this commit can safely resume generation. After it, the
+    # agent may have placed an order, so only a person can resolve uncertainty.
+    checkpoint(db, event, "working")
+    db.commit()
     try:
         reply, documents = await run_in_threadpool(
             ask_agent, messages + [HumanMessage(content=event.text)], business_id, customer_id
         )
-        db.refresh(conversation)
-        if conversation.is_ai_paused:
-            return # Someone took over while the AI was thinking.
+        document_failed = False
         for document in documents:
+            db.refresh(conversation)
+            if conversation.is_ai_paused:
+                return
+            checkpoint(db, event, "working")
+            db.commit()
             if not await deliver_document(db, conversation, event.contact, UUID(document["id"])):
                 reply = f"{reply}\n\n{DOCUMENT_FAILED}".strip()
-                pause_ai(conversation, "document_failed")
+                document_failed = True
                 break
         if not reply.strip():
+            if not documents:
+                needs_review(db, conversation, "reply_failed")
+            else:
+                checkpoint(db, event, "done")
+                db.commit()
             return
+        db.refresh(conversation)
+        if conversation.is_ai_paused:
+            return
+        if document_failed:
+            pause_ai(conversation, "document_failed")
+        checkpoint(db, event, "working")
         db.commit()
         try:
             sent = await send_whatsapp_message(business_id, event.contact, reply)
+            checkpoint(db, event, "done")
             add_agent_message(db, conversation, reply, sent["id"])
         except WhatsAppError as e:
             logger.error(f"AI reply in conversation {conversation_id} wasn't confirmed: {e.detail}")
+            needs_review(db, conversation, "reply_unconfirmed")
             add_agent_message(db, conversation, f"[Delivery not confirmed] {reply}")
     except Exception:
         db.rollback()
+        needs_review(db, conversation, "reply_unconfirmed")
         logger.exception(f"Could not answer a WhatsApp message in conversation {conversation_id}")
 
 
