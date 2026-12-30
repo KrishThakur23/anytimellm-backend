@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from uuid import UUID
 from typing import List, Optional
 
-from app.database import get_db
+from app.database import request_db
 from app.models import Document, DocumentFile, Business
 from app.schemas import DocumentOut, PaginatedDocument
 from app.services.parser import parser_registry
@@ -117,7 +117,7 @@ async def upload_document_file(
     business_name: Optional[str] = Form(None),
     business_type: Optional[str] = Form(None),
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Uploads a file (PDF, TXT, Image), extracts text using local parsers/OCR, and indexes embeddings into Pinecone."""
     if current_user.business_id != business_id:
@@ -219,7 +219,7 @@ async def crawl_website_url(
     business_id: UUID = Form(...),
     url: str = Form(...),
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Crawls a website URL, scrapes text content via HTML parser, and indexes embeddings into Pinecone."""
     if current_user.business_id != business_id:
@@ -309,7 +309,7 @@ def list_business_documents(
     page: int = Query(1, ge=1),
     limit: int = Query(10, ge=1, le=100),
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Fetch status and list of documents uploaded by the tenant."""
     if current_user.business_id != business_id:
@@ -340,7 +340,7 @@ def update_business_document(
     document_id: UUID,
     payload: DocumentUpdate,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Sets whether the assistant may send the file to customers."""
     if current_user.business_id != business_id:
@@ -359,7 +359,7 @@ def delete_business_document(
     business_id: UUID,
     document_id: UUID,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Deletes a business document from the database and removes its vectors from the vector store."""
     if current_user.business_id != business_id:

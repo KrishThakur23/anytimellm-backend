@@ -3,13 +3,13 @@ import jwt
 from app.services.agent.graph import ModelUnavailable
 from app.config import settings
 from urllib.parse import quote
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 from uuid import UUID
 from typing import List
 from langchain_core.messages import HumanMessage, AIMessage
 
-from app.database import get_db
+from app.database import request_db
 from app.rate_limits import limiter
 from app.models import Business, Customer, Conversation, Message
 from app.schemas import ChatAttachment, ChatMessageIn, ChatMessageOut
@@ -29,7 +29,7 @@ def chat_with_agent(
     request: Request,
     business_id: UUID,
     payload: ChatMessageIn,
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Processes web chat messages, runs the compiled LangGraph orchestration agent, and returns the response."""
     # 1. Verify business
@@ -195,7 +195,7 @@ def chat_with_agent(
 
 
 @router.get("/{business_id}/documents/{document_id}")
-def download_shared_document(business_id: UUID, document_id: UUID, db: Session = Depends(get_db)):
+def download_shared_document(business_id: UUID, document_id: UUID, db: Session = request_db):
     """Downloads a file the business lets customers have. Anyone with the link can, as in the chat itself."""
     document = shared_document(db, business_id, document_id)
     if not document or not document.file:

@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 from uuid import UUID
 from typing import Dict, Any, List
 
-from app.database import get_db
+from app.database import request_db
 from app.models import Business, Catalog
 from app.schemas import OnboardingStart, OnboardingChatInput, OnboardingChatResponse
 from app.services.security import get_current_user
@@ -120,7 +120,7 @@ def check_onboarding_completed(business_type: str, collected: dict) -> bool:
 def start_onboarding(
     payload: OnboardingStart,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Initializes onboarding for a selected business type."""
     biz = db.query(Business).filter(Business.id == current_user.business_id).first()
@@ -172,7 +172,7 @@ def start_onboarding(
 async def chat_onboarding(
     payload: OnboardingChatInput,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Processes user chat messages, extracts parameters, and advances setup wizard."""
     biz = db.query(Business).filter(Business.id == current_user.business_id).first()

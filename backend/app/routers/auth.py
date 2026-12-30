@@ -9,7 +9,7 @@ from uuid import UUID
 from typing import List
 
 from sqlalchemy import func, select, true, tuple_
-from app.database import get_db
+from app.database import request_db
 from app.models import Booking, Business, CalendarSettings, Catalog, Order, Conversation, Message, Document
 from app.schemas import BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
 from app.services import calendar
@@ -28,7 +28,7 @@ router = APIRouter(prefix="/api/businesses", tags=["Businesses & Tenant Settings
 def get_business_details(
     business_id: UUID,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Fetch details and current configuration settings for a business."""
     if current_user.business_id != business_id:
@@ -72,7 +72,7 @@ def order_metrics(db, business_id, since):
 
 
 @router.get("/{business_id}/analytics")
-def analytics(business_id: UUID, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+def analytics(business_id: UUID, current_user=Depends(get_current_user), db: Session = request_db):
     from datetime import datetime, timedelta, timezone
     if current_user.business_id != business_id:
         raise HTTPException(status_code=403, detail="Not authorized.")
@@ -88,7 +88,7 @@ def analytics(business_id: UUID, current_user=Depends(get_current_user), db: Ses
 def get_business_stats(
     business_id: UUID,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Fetch real database aggregates and metrics for the dashboard overview tab."""
     if current_user.business_id != business_id:
@@ -166,7 +166,7 @@ def update_business_settings(
     business_id: UUID,
     payload: dict,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Update custom API settings (system prompt, model, temperature, etc.) for a business."""
     if current_user.business_id != business_id:
@@ -217,7 +217,7 @@ def add_catalog_item(
     business_id: UUID,
     payload: CatalogCreate,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Add a menu item, subscription, or catalog asset to the business's relational data store."""
     if current_user.business_id != business_id:
@@ -253,7 +253,7 @@ def get_business_catalog(
     page: int = Query(1, ge=1),
     limit: int = Query(10, ge=1, le=100),
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Retrieve catalog list representing items owned by this business tenant."""
     if current_user.business_id != business_id:
@@ -282,7 +282,7 @@ def get_business_orders(
     page: int = Query(1, ge=1),
     limit: int = Query(10, ge=1, le=100),
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Retrieve all orders placed by customers for this business tenant."""
     if current_user.business_id != business_id:
@@ -332,7 +332,7 @@ async def update_order_status(
     order_id: UUID,
     payload: dict,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Update status of a specific order ('pending', 'confirmed', or 'cancelled') and notify the customer via WhatsApp."""
     if current_user.business_id != business_id:
@@ -426,7 +426,7 @@ def recent_messages(db, conversation_ids):
 
 @router.get("/{business_id}/chats/{conversation_id}/history")
 def chat_history(business_id: UUID, conversation_id: UUID, before: UUID,
-                 current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+                 current_user=Depends(get_current_user), db: Session = request_db):
     if current_user.business_id != business_id:
         raise HTTPException(status_code=403, detail="Not authorized.")
     cursor = db.query(Message).join(Conversation).filter(
@@ -450,7 +450,7 @@ def get_business_chats(
     page: int = Query(1, ge=1),
     limit: int = Query(10, ge=1, le=100),
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
-    db: Session = Depends(get_db),
+    db: Session = request_db,
 ):
     # Keep authentication, reads and connection release in one worker. Otherwise
     # workers waiting for a checkout can starve authenticated requests holding one.
@@ -516,7 +516,7 @@ async def chat_stream(
     business_id: UUID,
     request: Request,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Session = request_db,
 ):
     if current_user.business_id != business_id:
         raise HTTPException(status_code=403, detail="Not authorized.")
@@ -597,7 +597,7 @@ async def send_manual_chat_reply(
     conversation_id: UUID,
     payload: MessageCreate,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Save a manual agent message response and transmit it back to the customer's WhatsApp number."""
     if current_user.business_id != business_id:
@@ -632,7 +632,7 @@ def update_conversation_status(
     conversation_id: UUID,
     payload: dict,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Toggle the AI Agent pause flag or update the conversation status."""
     if current_user.business_id != business_id:
@@ -695,7 +695,7 @@ async def initiate_new_chat(
     business_id: UUID,
     payload: InitiateChatRequest,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Manually initiate a new conversation with a customer by sending the first message."""
     if current_user.business_id != business_id:

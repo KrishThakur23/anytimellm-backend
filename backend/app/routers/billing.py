@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database import get_db
+from app.database import request_db
 from app.models import PayUOrder
 from app.rate_limits import limiter
 from app.services.billing import payu
@@ -28,7 +28,7 @@ class Checkout(BaseModel, extra="forbid"):
 
 @router.get("/payu")
 def checkout_state(response: Response, txnid: str | None = None,
-                   user=Depends(get_current_user), db: Session = Depends(get_db)):
+                   user=Depends(get_current_user), db: Session = request_db):
     response.headers["Cache-Control"] = "no-store"
     if not settings.PAYU_ENABLED or user.role != "owner":
         return {"enabled": False}
@@ -52,7 +52,7 @@ def checkout_state(response: Response, txnid: str | None = None,
 @router.post("/payu/checkout")
 @limiter.limit("8/minute")
 def checkout(request: Request, response: Response, payload: Checkout,
-             user=Depends(get_current_user), db: Session = Depends(get_db)):
+             user=Depends(get_current_user), db: Session = request_db):
     if user.role != "owner" or user.business_id != payload.business_id:
         raise HTTPException(403, "Only the owner can pay for this workspace.")
     response.headers["Cache-Control"] = "no-store"
@@ -95,7 +95,7 @@ async def payment_return(request: Request):
 def get_subscription_status(
     business_id: UUID,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     """Retrieve subscription and trial status for a business."""
     if current_user.business_id != business_id:
@@ -124,7 +124,7 @@ class UpgradeRequest(BaseModel):
 def upgrade_subscription(
     payload: UpgradeRequest,
     current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ):
     # No checkout provider has verified a payment for this request.
     raise HTTPException(status_code=503, detail="Online upgrades are unavailable. Contact support.")

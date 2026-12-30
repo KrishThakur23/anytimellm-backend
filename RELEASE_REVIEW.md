@@ -59,3 +59,11 @@ sudo journalctl -u anytimellm-check.service -n 20
 ```
 
 These checks record local failures in journald. Configure external uptime checks and alarm delivery separately. The timer cannot report a stopped host. Disable with `sudo systemctl disable --now anytimellm-check.timer`.
+
+## Dashboard database concurrency
+
+Install the updated backend requirements before starting the service. Request sessions use FastAPI function scope so chat streams release their database capacity before sending events. No new environment variables are needed.
+
+Each API process admits up to DB_POOL_SIZE concurrent requests that use the shared session dependency. With at least two slots, non-read requests can use all but one. DB_MAX_OVERFLOW provides additional capacity for background work, which also competes for the same SQLAlchemy pool. Account for all processes when budgeting database connections. A full admission queue times out after DB_POOL_TIMEOUT seconds and returns HTTP 503 with Retry-After. Check the outcome of a write before retrying.
+
+From backend/ with TEST_DATABASE_URL pointing at an empty disposable PostgreSQL database, run `CONCURRENCY=64 READS=192 python -m tests.load_dashboard`. This creates one synthetic workspace and reads eight authenticated endpoints. It checks status codes and outstanding pool checkouts. It excludes external services and production network latency.

@@ -10,7 +10,7 @@ from app.models import MetaConnection, MetaInbox
 from app.services import meta_cloud
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import request_db
 from app.models import User
 from app.services.analytics import log_conversion_event
 from app.services.security import get_current_user
@@ -28,13 +28,13 @@ router = APIRouter(
 
 
 @router.get("")
-def get_whatsapp_status(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_whatsapp_status(current_user: User = Depends(get_current_user), db: Session = request_db):
     link = db.get(MetaConnection, current_user.business_id)
     return meta_cloud.status(link) if link else {"status": "unlinked"}
 
 
 @router.delete("")
-def unlink_whatsapp(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def unlink_whatsapp(current_user: User = Depends(get_current_user), db: Session = request_db):
     owner(current_user)
     link = db.get(MetaConnection, current_user.business_id, with_for_update=True)
     if link:
@@ -68,7 +68,7 @@ def meta_config(current_user: User = Depends(get_current_user)):
 @router.post("/meta")
 @limiter.limit("10/minute")
 async def finish_meta(request: Request, payload: MetaSignup, current_user: User = Depends(get_current_user),
-                      db: Session = Depends(get_db)):
+                      db: Session = request_db):
     owner(current_user)
     if not meta_cloud.ready():
         raise HTTPException(503, "Meta signup is disabled.")

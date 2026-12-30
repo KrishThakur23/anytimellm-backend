@@ -12,7 +12,7 @@ from uuid import UUID
 import uuid
 
 from app.config import settings
-from app.database import get_db
+from app.database import request_db
 from app.models import User, RevokedToken
 
 def is_token_revoked(db: Session, jti: str) -> bool:
@@ -81,7 +81,7 @@ def session_user(db, claims):
 def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
-    db: Session = Depends(get_db)
+    db: Session = request_db
 ) -> User:
     """FastAPI dependency to extract and validate the JWT bearer token, resolving the authenticated User."""
     token = credentials.credentials

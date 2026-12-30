@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy.orm import Session, joinedload
 
-from app.database import get_db
+from app.database import request_db
 from app.services.calendar import local_now
 from app.models import Business, Customer, Lead, LeadContact, User
 from app.services.leads import assign, send_alerts, set_stage
@@ -92,7 +92,7 @@ def list_leads(
     stage: Literal["all", "open", "new", "contacted", "won", "lost", "due", "unassigned"] = "all",
     sort: Literal["latest", "value", "follow_up"] = "latest",
     today: Optional[date] = None,
-    user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    user: User = Depends(get_current_user), db: Session = request_db
 ):
     business_today = local_now(db.get(Business, user.business_id)).date()
     leads = db.query(Lead).filter(Lead.business_id == user.business_id)
@@ -130,7 +130,7 @@ def list_leads(
 
 
 @router.get("/contacts", response_model=List[ContactOut])
-def list_contacts(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_contacts(user: User = Depends(get_current_user), db: Session = request_db):
     return (
         db.query(LeadContact).filter(LeadContact.business_id == user.business_id)
         .order_by(LeadContact.min_value.desc(), LeadContact.name).all()
@@ -138,7 +138,7 @@ def list_contacts(user: User = Depends(get_current_user), db: Session = Depends(
 
 
 @router.post("/contacts", response_model=ContactOut, status_code=201)
-def add_contact(payload: ContactIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def add_contact(payload: ContactIn, user: User = Depends(get_current_user), db: Session = request_db):
     contacts = db.query(LeadContact).filter(LeadContact.business_id == user.business_id).all()
     phone = whatsapp_contact(payload.phone)
     if not phone or not phone.isdigit():
@@ -154,7 +154,7 @@ def add_contact(payload: ContactIn, user: User = Depends(get_current_user), db: 
 
 
 @router.delete("/contacts/{contact_id}", status_code=204)
-def remove_contact(contact_id: UUID, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def remove_contact(contact_id: UUID, user: User = Depends(get_current_user), db: Session = request_db):
     contact = db.query(LeadContact).filter(
         LeadContact.id == contact_id, LeadContact.business_id == user.business_id
     ).first()
@@ -173,7 +173,7 @@ def remove_contact(contact_id: UUID, user: User = Depends(get_current_user), db:
 
 @router.patch("/{lead_id}", response_model=LeadOut)
 def change_status(
-    lead_id: UUID, payload: LeadUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    lead_id: UUID, payload: LeadUpdate, user: User = Depends(get_current_user), db: Session = request_db
 ):
     lead = find_lead(db, user, lead_id)
     if not payload.model_fields_set or ("status" in payload.model_fields_set and not payload.status):
@@ -196,7 +196,7 @@ def change_status(
 
 @router.post("/{lead_id}/assign/{contact_id}", response_model=LeadOut)
 async def assign_lead(
-    lead_id: UUID, contact_id: UUID, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    lead_id: UUID, contact_id: UUID, user: User = Depends(get_current_user), db: Session = request_db
 ):
     """Passes the lead to someone, or tells them again, and reports how the alert went."""
     lead = find_lead(db, user, lead_id)

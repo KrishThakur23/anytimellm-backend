@@ -8,7 +8,7 @@ from pydantic import AfterValidator, BaseModel, Field, StringConstraints
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
-from app.database import get_db
+from app.database import request_db
 from app.models import Bookable, Booking, Business, CalendarSettings, Catalog, ClassSession, Order, User
 from app.services import calendar, class_schedule
 from app.services.calendar import DEFAULT_TIMEZONE, MAX_MINUTES, WEEKDAYS, CalendarError
@@ -151,7 +151,7 @@ class PlacesIn(BaseModel):
     class_places: Dict[Annotated[str, StringConstraints(max_length=255)], Places] = Field(max_length=500)
 
 
-def get_settings(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> CalendarSettings:
+def get_settings(user: User = Depends(get_current_user), db: Session = request_db) -> CalendarSettings:
     """The calendar of the business that is logged in. It is created on first use, because bookings lock its row."""
     settings = db.get(CalendarSettings, user.business_id)
     if not settings:
@@ -196,12 +196,12 @@ def describe_bookable(bookable: Bookable) -> dict:
 
 
 @router.get("/settings", response_model=SettingsOut)
-def read_settings(settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)):
+def read_settings(settings: CalendarSettings = Depends(get_settings), db: Session = request_db):
     return describe(db, settings)
 
 
 @router.put("/settings", response_model=SettingsOut)
-def change_settings(payload: SettingsIn, settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)):
+def change_settings(payload: SettingsIn, settings: CalendarSettings = Depends(get_settings), db: Session = request_db):
     if payload.timezone not in available_timezones():
         raise HTTPException(400, "Choose a time zone from the list.")
     business = db.get(Business, settings.business_id)
@@ -217,7 +217,7 @@ def change_settings(payload: SettingsIn, settings: CalendarSettings = Depends(ge
 
 
 @router.post("/bookables", response_model=BookableOut, status_code=201)
-def add_bookable(payload: BookableIn, settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)):
+def add_bookable(payload: BookableIn, settings: CalendarSettings = Depends(get_settings), db: Session = request_db):
     """Adds a person, table or room that customers can book."""
     if len(require_free_name(db, settings.business_id, payload.name)) >= MAX_BOOKABLES:
         raise HTTPException(400, f"You can add up to {MAX_BOOKABLES}.")
@@ -230,7 +230,7 @@ def add_bookable(payload: BookableIn, settings: CalendarSettings = Depends(get_s
 @router.put("/bookables/{bookable_id}", response_model=BookableOut)
 def change_bookable(
     bookable_id: UUID, payload: BookableIn,
-    settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)
+    settings: CalendarSettings = Depends(get_settings), db: Session = request_db
 ):
     bookable = find_bookable(db, settings.business_id, bookable_id)
     require_free_name(db, settings.business_id, payload.name, bookable_id)
@@ -241,7 +241,7 @@ def change_bookable(
 
 
 @router.delete("/bookables/{bookable_id}", status_code=204)
-def remove_bookable(bookable_id: UUID, settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)):
+def remove_bookable(bookable_id: UUID, settings: CalendarSettings = Depends(get_settings), db: Session = request_db):
     """Stops new bookings. The ones already made stay in the calendar."""
     calendar.lock(db, settings.business_id)
     find_bookable(db, settings.business_id, bookable_id).is_active = False
@@ -267,7 +267,7 @@ def require_free_name(db: Session, business_id: UUID, name: str, own_id: Optiona
 
 @router.put("/services/{catalog_id}", response_model=ServiceOut)
 def change_service_length(
-    catalog_id: UUID, payload: ServiceIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    catalog_id: UUID, payload: ServiceIn, user: User = Depends(get_current_user), db: Session = request_db
 ):
     item = db.query(Catalog).filter(Catalog.id == catalog_id, Catalog.business_id == user.business_id).first()
     if not item:
@@ -281,7 +281,7 @@ def change_service_length(
 @router.get("/day", response_model=DayOut)
 def read_day(
     day: Optional[date] = Query(None, alias="date"),
-    settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)
+    settings: CalendarSettings = Depends(get_settings), db: Session = request_db
 ):
     """Everything that happens on one day, which is today unless `date` says otherwise."""
     business_id = settings.business_id
@@ -350,7 +350,7 @@ def describe_booking(booking: Booking) -> dict:
 
 
 @router.post("/bookings", response_model=BookingOut, status_code=201)
-def take_time(payload: BookingIn, settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)):
+def take_time(payload: BookingIn, settings: CalendarSettings = Depends(get_settings), db: Session = request_db):
     """Takes time for a walk-in, a phone booking or a break. The owner may do that outside opening hours too."""
     start, end = payload.starts_at.replace(tzinfo=None), payload.ends_at.replace(tzinfo=None)
     if not timedelta(0) < end - start <= timedelta(days=31):
@@ -370,7 +370,7 @@ def take_time(payload: BookingIn, settings: CalendarSettings = Depends(get_setti
 
 
 @router.delete("/bookings/{booking_id}", status_code=204)
-def free_up_time(booking_id: UUID, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def free_up_time(booking_id: UUID, user: User = Depends(get_current_user), db: Session = request_db):
     booking = db.query(Booking).filter(Booking.id == booking_id, Booking.business_id == user.business_id).first()
     if not booking:
         raise HTTPException(404, "This is no longer in your calendar.")
@@ -381,7 +381,7 @@ def free_up_time(booking_id: UUID, user: User = Depends(get_current_user), db: S
 
 
 @router.put("/feed", response_model=SettingsOut)
-def link_feed(payload: FeedIn, settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)):
+def link_feed(payload: FeedIn, settings: CalendarSettings = Depends(get_settings), db: Session = request_db):
     """Copies classes from the owner's own calendar, and keeps them up to date from then on."""
     try:
         class_schedule.sync(db, db.get(Business, settings.business_id), payload.link)
@@ -392,7 +392,7 @@ def link_feed(payload: FeedIn, settings: CalendarSettings = Depends(get_settings
 
 
 @router.post("/feed/sync", response_model=SettingsOut)
-def sync_feed(settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)):
+def sync_feed(settings: CalendarSettings = Depends(get_settings), db: Session = request_db):
     if not settings.feed_url:
         raise HTTPException(400, "Link a calendar first.")
     sync_or_explain(db, db.get(Business, settings.business_id), settings)
@@ -409,7 +409,7 @@ def sync_or_explain(db: Session, business: Business, settings: CalendarSettings)
 
 
 @router.put("/feed/places", response_model=SettingsOut)
-def change_places(payload: PlacesIn, settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)):
+def change_places(payload: PlacesIn, settings: CalendarSettings = Depends(get_settings), db: Session = request_db):
     """How many people fit in a class. Classes without a number can't be booked by customers."""
     settings.default_places = payload.default_places
     settings.class_places = payload.class_places
@@ -418,7 +418,7 @@ def change_places(payload: PlacesIn, settings: CalendarSettings = Depends(get_se
 
 
 @router.delete("/feed", response_model=SettingsOut)
-def unlink_feed(settings: CalendarSettings = Depends(get_settings), db: Session = Depends(get_db)):
+def unlink_feed(settings: CalendarSettings = Depends(get_settings), db: Session = request_db):
     """Forgets the link and the classes. Ones that customers booked stay visible, marked as removed."""
     calendar.lock(db, settings.business_id)
     settings.feed_url = settings.feed_name = settings.feed_synced_at = settings.feed_error = None

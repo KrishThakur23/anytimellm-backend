@@ -5,7 +5,7 @@ from uuid import UUID
 import jwt
 
 from app.config import settings
-from app.database import get_db
+from app.database import request_db
 from app.rate_limits import limiter
 from app.models import Business, User, RevokedToken
 from app.schemas import UserRegister, UserLogin, TokenOut, UserOut, BusinessOut, GoogleAuthPayload, GoogleAuthResponse
@@ -18,7 +18,7 @@ router = APIRouter(prefix="/api/auth", tags=["User Authentication"])
 
 @router.post("/register", response_model=TokenOut, status_code=status.HTTP_201_CREATED)
 @limiter.limit("6/minute")
-def register_user(request: Request, payload: UserRegister, response: Response, db: Session = Depends(get_db)):
+def register_user(request: Request, payload: UserRegister, response: Response, db: Session = request_db):
     """Register a new business tenant and its primary administrator account."""
     # Check if user email already exists
     existing_user = db.query(User).filter(User.email == payload.email.lower().strip()).first()
@@ -29,6 +29,8 @@ def register_user(request: Request, payload: UserRegister, response: Response, d
         )
 
     try:
+        db.rollback()
+        password_hash = hash_password(payload.password)
         # Create Business
         new_biz = Business(
             name=payload.business_name,
@@ -43,7 +45,7 @@ def register_user(request: Request, payload: UserRegister, response: Response, d
         new_user = User(
             business_id=new_biz.id,
             email=payload.email.lower().strip(),
-            hashed_password=hash_password(payload.password)
+            hashed_password=password_hash
         )
         db.add(new_user)
         db.commit()
@@ -75,9 +77,10 @@ def register_user(request: Request, payload: UserRegister, response: Response, d
 
 @router.post("/login", response_model=TokenOut)
 @limiter.limit("15/minute")
-def login_user(request: Request, payload: UserLogin, response: Response, db: Session = Depends(get_db)):
+def login_user(request: Request, payload: UserLogin, response: Response, db: Session = request_db):
     """Log in as an administrator to retrieve access tokens for console management."""
     user = db.query(User).filter(User.email == payload.email.lower().strip()).first()
+    db.close()  # Use the loaded credentials without a checkout during bcrypt.
     if not user or not verify_password(payload.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -99,7 +102,7 @@ def login_user(request: Request, payload: UserLogin, response: Response, db: Ses
     )
 
 @router.get("/me", response_model=UserOut)
-def get_user_profile(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_user_profile(current_user: User = Depends(get_current_user), db: Session = request_db):
     """Retrieve details of the currently authenticated admin user."""
     from app.services.permissions import check_subscription_expiry
     check_subscription_expiry(db, current_user.business_id)
@@ -107,7 +110,7 @@ def get_user_profile(current_user: User = Depends(get_current_user), db: Session
     return current_user
 
 @router.post("/refresh", response_model=TokenOut)
-def refresh_token(request: Request, db: Session = Depends(get_db)):
+def refresh_token(request: Request, db: Session = request_db):
     """Refresh the access token using the HttpOnly refresh token cookie."""
     refresh_token_cookie = request.cookies.get("refresh_token")
     if not refresh_token_cookie:
@@ -145,7 +148,7 @@ def refresh_token(request: Request, db: Session = Depends(get_db)):
         raise HTTPException(status_code=401, detail="Invalid or expired refresh token.") from None
 
 @router.post("/logout")
-def logout(request: Request, response: Response, db: Session = Depends(get_db)):
+def logout(request: Request, response: Response, db: Session = request_db):
     from datetime import datetime, timezone
 
     from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -186,7 +189,7 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)):
     return {"detail": "Logged out successfully."}
 
 @router.get("/business", response_model=BusinessOut)
-def get_user_business(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_user_business(current_user: User = Depends(get_current_user), db: Session = request_db):
     """Retrieve business tenant settings for the currently authenticated admin user."""
     biz = db.query(Business).filter(Business.id == current_user.business_id).first()
     if not biz:
@@ -211,7 +214,7 @@ def verify_google_token(token: str, client_id: str):
 
 @router.post("/google", response_model=GoogleAuthResponse)
 @limiter.limit("15/minute")
-def google_auth(request: Request, payload: GoogleAuthPayload, response: Response, db: Session = Depends(get_db)):
+def google_auth(request: Request, payload: GoogleAuthPayload, response: Response, db: Session = request_db):
     """Authenticate via Google Sign-In. Registers user and business if registration is not yet completed."""
     from app.config import settings
     
@@ -256,6 +259,9 @@ def google_auth(request: Request, payload: GoogleAuthPayload, response: Response
         )
         
     try:
+        import secrets
+        db.rollback()
+        password_hash = hash_password(secrets.token_urlsafe(32))
         new_biz = Business(
             name=payload.business_name,
             api_settings={
@@ -265,13 +271,10 @@ def google_auth(request: Request, payload: GoogleAuthPayload, response: Response
         db.add(new_biz)
         db.flush()
         
-        import secrets
-        random_pwd = secrets.token_urlsafe(32)
-        
         new_user = User(
             business_id=new_biz.id,
             email=email,
-            hashed_password=hash_password(random_pwd)
+            hashed_password=password_hash
         )
         db.add(new_user)
         db.commit()
