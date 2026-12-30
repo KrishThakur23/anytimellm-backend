@@ -1,0 +1,64 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Private 30-day archive for encrypted AnytimeLLM database backups
+Resources:
+  Archive:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'anytimellm-db-${AWS::AccountId}-${AWS::Region}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireApplicationDumps
+            Prefix: database/
+            ExpirationInDays: 30
+            Status: Enabled
+  Writer:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: AnytimeLLMBackupWriter
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: AppendEncryptedDumps
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${Archive.Arn}/database/*.dump.age'
+                Condition:
+                  Bool:
+                    aws:SecureTransport: 'true'
+                  StringEquals:
+                    s3:x-amz-server-side-encryption: AES256
+                  'Null':
+                    s3:if-none-match: 'false'
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: AnytimeLLMBackupWriter
+      Roles:
+        - !Ref Writer
+Outputs:
+  Bucket:
+    Value: !Ref Archive
+  InstanceProfile:
+    Value: !Ref Profile

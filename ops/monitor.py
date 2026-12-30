@@ -13,6 +13,7 @@ from urllib.request import urlopen
 
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
 ISSUES = {
+    "backup": "Database backup, restore check or configured S3 upload failed or overdue",
     "local": "Backend health check failed on EC2",
     "public": "Public HTTPS API health check failed",
     "database": "PostgreSQL unavailable",
@@ -34,10 +35,36 @@ def healthy(url):
         return False
 
 
+def backup_healthy(folder):
+    try:
+        result = subprocess.run(
+            ["systemctl", "show", "anytimellm-backup.service", "-p", "Result", "--value"],
+            capture_output=True, timeout=3, check=True, env={"PATH": "/usr/bin:/bin"})
+        if result.stdout.strip() != b"success":
+            return False
+        active = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "anytimellm-backup.timer"],
+            capture_output=True, timeout=3, env={"PATH": "/usr/bin:/bin"})
+        if active.returncode:
+            return False
+        now = datetime.now(timezone.utc).timestamp()
+        for marker in ("verified", "uploaded"):
+            path = folder / marker
+            if marker == "uploaded" and not path.exists():
+                continue  # First successful S3 upload enables freshness monitoring.
+            if not 0 <= now - int(path.read_text()) < 30 * 3600:
+                return False
+        return True
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def run_checks():
     checks = {"local": healthy("http://127.0.0.1:8000/")}
     if public := os.getenv("MONITOR_PUBLIC_URL"):
         checks["public"] = public.startswith("https://") and healthy(public)
+    if Path("/etc/systemd/system/anytimellm-backup.timer").exists():
+        checks["backup"] = backup_healthy(Path("/var/lib/anytimellm-backup"))
     disk = shutil.disk_usage(BACKEND)
     checks["disk"] = disk.free > disk.total * .05
     if disk.free <= disk.total * .10:

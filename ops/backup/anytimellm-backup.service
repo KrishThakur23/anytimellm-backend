@@ -1,0 +1,19 @@
+[Unit]
+Description=Encrypt and restore-test AnytimeLLM PostgreSQL backup
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/anytimellm-backend/backend
+StateDirectory=anytimellm-backup
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=-/etc/anytimellm-backup.env
+ExecStart=/home/ubuntu/anytimellm-backend/backend/venv/bin/python /opt/anytimellm-backup/backup.py
+TimeoutStartSec=45min
+Nice=15
+IOSchedulingClass=idle
+PrivateTmp=true
+NoNewPrivileges=true
+LimitCORE=0

@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily AnytimeLLM backup at 03:15 India time
+
+[Timer]
+OnCalendar=*-*-* 21:45:00 UTC
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
