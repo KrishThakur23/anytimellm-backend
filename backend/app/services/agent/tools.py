@@ -1,11 +1,8 @@
 import logging
 import json
-from typing import Dict, Any, List
-from sqlalchemy import text
 from app.database import SessionLocal
 from app.services.vector_db import search_vector_store
-from app.models import Catalog, Order, Customer, Business
-from app.services.agent.business_tools import can_book_times
+from app.models import Catalog, Order, Business
 from app.services.calendar import say_booking
 
 logger = logging.getLogger(__name__)
@@ -42,7 +39,7 @@ def query_catalog_sql_tool(search_query: str, business_id: str) -> str:
         # Check if structured catalog table is empty for this tenant
         total_items = db.query(Catalog).filter(Catalog.business_id == biz_uuid).count()
         if total_items == 0:
-            return "No structured catalog items found. Note: The structured SQL catalog is currently empty for this business. Please search the unstructured uploaded documents using query_vector_store_tool to find the menu, price lists, or business details."
+            return "No structured catalog items found. Note: The structured SQL catalog is currently empty for this business. No prices can be verified."
             
         # Parse query for generic words
         query_text = search_query.strip().lower() if search_query else ""
@@ -72,7 +69,7 @@ def query_catalog_sql_tool(search_query: str, business_id: str) -> str:
         for item in results:
             item_data = {
                 "name": item.name,
-                "price": float(item.price) if item.price else 0.0,
+                "price": float(item.price) if item.price is not None else None,
                 "description": item.description or "",
                 "category": item.category or ""
             }
@@ -82,7 +79,7 @@ def query_catalog_sql_tool(search_query: str, business_id: str) -> str:
                 item_data["available_sizes"] = attrs.get("sizes", [])
             elif b_type == "grocery":
                 item_data["unit"] = attrs.get("unit", "piece")
-                item_data["stock_quantity"] = attrs.get("stock_quantity", 0)
+                item_data["stock_quantity"] = attrs.get("stock_quantity")
             elif b_type.lower() == "salon":
                 # Who is free depends on the day, which only the calendar knows.
                 if attrs.get("duration"):
@@ -96,73 +93,6 @@ def query_catalog_sql_tool(search_query: str, business_id: str) -> str:
     except Exception as e:
         logger.error(f"Error query catalog tool: {e}")
         return f"Error executing catalog search: {str(e)}"
-    finally:
-        db.close()
-
-
-def place_order_tool(customer_id: str, business_id: str, order_items_json: str) -> str:
-    """Write action to place an order for catalog items. Takes structured JSON string of items and quantity."""
-    db = SessionLocal()
-    try:
-        import uuid
-        cust_uuid = uuid.UUID(customer_id) if isinstance(customer_id, str) else customer_id
-        biz_uuid = uuid.UUID(business_id) if isinstance(business_id, str) else business_id
-
-        # Parse items check
-        try:
-            items = json.loads(order_items_json)
-        except json.JSONDecodeError:
-            return "Error: order_items_json is invalid JSON format."
-
-        # Verify customer belongs to the business
-        customer = db.query(Customer).filter(Customer.id == cust_uuid, Customer.business_id == biz_uuid).first()
-        if not customer:
-            return "Error: Customer profile not found or invalid business tenant."
-
-        # Fetch business to check business_type
-        biz = db.query(Business).filter(Business.id == biz_uuid).first()
-        b_type = biz.business_type if (biz and biz.business_type) else "dining"
-
-        # Type-specific validation checks
-        has_time = any(isinstance(item, dict) and item.get("time_slot") for item in items)
-        if has_time and can_book_times(db, biz_uuid):
-            return "Error: Nothing was booked. Times have to be booked with book_appointment_tool, after check_availability_tool."
-        if b_type == "clothing":
-            for item in items:
-                if not item.get("size") or not item.get("color"):
-                    return "Error: Please specify both 'size' and 'color' for the clothing item you wish to order."
-        elif b_type.lower() == "salon" and not can_book_times(db, biz_uuid):
-            for item in items:
-                if not item.get("time_slot") or not item.get("date"):
-                    return "Error: Please specify both 'date' and 'time_slot' for your salon appointment booking."
-
-        # Create structured order
-        new_order = Order(
-            business_id=biz_uuid,
-            customer_id=cust_uuid,
-            details={"items": items},
-            status="pending"
-        )
-        db.add(new_order)
-        db.commit()
-        db.refresh(new_order)
-        
-        logger.info(f"Order created successfully: {new_order.id}")
-        
-        msg = "Order placed successfully. A representative will contact you to confirm."
-        if has_time:
-            msg = "Request sent, not booked yet. The business still has to confirm the time."
-
-        return json.dumps({
-            "status": "success",
-            "order_id": str(new_order.id),
-            "message": msg,
-            "details": new_order.details
-        })
-    except Exception as e:
-        db.rollback()
-        logger.error(f"Error placing order: {e}")
-        return f"Error submitting order: {str(e)}"
     finally:
         db.close()
 
@@ -197,41 +127,5 @@ def get_customer_orders_tool(customer_id: str, business_id: str) -> str:
     except Exception as e:
         logger.error(f"Error in get_customer_orders_tool: {e}")
         return f"Error retrieving orders: {str(e)}"
-    finally:
-        db.close()
-
-
-def cancel_order_tool(order_id: str, customer_id: str, business_id: str) -> str:
-    """Cancel a specific order using the order ID. The status of the order will be changed to 'cancelled'."""
-    db = SessionLocal()
-    try:
-        import uuid
-        ord_uuid = uuid.UUID(order_id) if isinstance(order_id, str) else order_id
-        cust_uuid = uuid.UUID(customer_id) if isinstance(customer_id, str) else customer_id
-        biz_uuid = uuid.UUID(business_id) if isinstance(business_id, str) else business_id
-        
-        order = (
-            db.query(Order)
-            .filter(Order.id == ord_uuid, Order.business_id == biz_uuid, Order.customer_id == cust_uuid)
-            .first()
-        )
-        if not order:
-            return f"Error: Order with ID '{order_id}' was not found for this account."
-            
-        if order.status == "cancelled":
-            return "This order has already been cancelled."
-            
-        order.status = "cancelled"
-        db.commit()
-        
-        return json.dumps({
-            "status": "success",
-            "message": "Your order has been cancelled successfully.",
-            "order_id": order_id
-        })
-    except Exception as e:
-        db.rollback()
-        logger.error(f"Error in cancel_order_tool: {e}")
-        return f"Error cancelling order: {str(e)}"
     finally:
         db.close()

@@ -91,6 +91,7 @@ class Conversation(Base):
     channel: Mapped[str] = mapped_column(String(50), nullable=False) # 'whatsapp' or 'web'
     status: Mapped[str] = mapped_column(String(50), default="active") # 'active' or 'closed'
     is_ai_paused: Mapped[bool] = mapped_column(Boolean, default=False, server_default='false')
+    pending_action: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
     ai_pause_reason: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     ai_paused_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)

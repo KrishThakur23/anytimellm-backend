@@ -95,12 +95,7 @@ def book_appointment_tool(
     replaces_order_id: Optional[str] = None, business_id: Injected = "", customer_id: Injected = ""
 ) -> str:
     """Book a time in the calendar. date is YYYY-MM-DD and time is HH:MM in 24-hour form. with_whom is the person, table or room exactly as check_availability_tool names it. To move an existing booking, pass its order ID as replaces_order_id: it is only given up if the new time works."""
-    with SessionLocal() as db:
-        booking = bookings.book_appointment(
-            db, db.get(Business, UUID(business_id)), UUID(customer_id), day_of(date), time_of(time), services,
-            with_whom, people_of(people), order_of(replaces_order_id)
-        )
-        return f"Booked and confirmed: {calendar.say_booking(booking)}, until {say_time(booking.ends_at)}. Order ID: {booking.order_id}"
+    raise CalendarError("Customer confirmation required.")
 
 
 @tool
@@ -148,12 +143,7 @@ def book_class_tool(
     business_id: Injected = "", customer_id: Injected = ""
 ) -> str:
     """Book places in a class from get_class_schedule_tool. date is YYYY-MM-DD and time is the class's start as HH:MM in 24-hour form. To change an existing booking, pass its order ID as replaces_order_id: it is only given up if the new one works."""
-    with SessionLocal() as db:
-        booking = bookings.book_class(
-            db, db.get(Business, UUID(business_id)), UUID(customer_id), day_of(date), time_of(time), class_name,
-            people_of(people), order_of(replaces_order_id)
-        )
-        return f"Booked and confirmed: {calendar.say_booking(booking)}, {booking.people} place(s). Order ID: {booking.order_id}"
+    raise CalendarError("Customer confirmation required.")
 
 
 @tool

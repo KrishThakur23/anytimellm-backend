@@ -51,6 +51,7 @@ def open_whatsapp_conversation(
 
 
 def pause_ai(conversation: Conversation, reason: str, at: Optional[datetime] = None):
+    conversation.pending_action = None
     conversation.is_ai_paused = True
     conversation.ai_pause_reason = reason
     conversation.ai_paused_at = at or datetime.utcnow()

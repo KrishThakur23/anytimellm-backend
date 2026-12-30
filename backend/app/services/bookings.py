@@ -41,7 +41,7 @@ def require_bookable_day(now: datetime, day: date):
 
 def book_appointment(
     db: Session, business: Business, customer_id: UUID, day: date, at: time, services: List[str],
-    with_whom: str, people: int = 1, replaces: Optional[UUID] = None
+    with_whom: str, people: int = 1, replaces: Optional[UUID] = None, *, commit: bool = True
 ) -> Booking:
     """Books one person, table or room. `replaces` is the order of an earlier booking to give up, if this one succeeds."""
     now = calendar.local_now(business)
@@ -55,6 +55,8 @@ def book_appointment(
 
     same = booked_before(db, business.id, customer_id, start).filter(Booking.bookable_id == bookable.id).first()
     if same and same.ends_at == end and same.order_id != replaces:
+        if same.people != people or (services and same.order.details.get("items") != items):
+            raise CalendarError("That slot already has a different booking. Request a change instead.")
         return same
     if replaces:
         give_up(db, business.id, customer_id, replaces)
@@ -68,13 +70,13 @@ def book_appointment(
 
     return save(
         db, business.id, customer_id, items or [{"name": bookable.name, "quantity": 1}],
-        Booking(bookable_id=bookable.id, starts_at=start, ends_at=end, people=people)
+        Booking(bookable_id=bookable.id, starts_at=start, ends_at=end, people=people), commit=commit
     )
 
 
 def book_class(
     db: Session, business: Business, customer_id: UUID, day: date, at: time, class_name: str,
-    people: int = 1, replaces: Optional[UUID] = None
+    people: int = 1, replaces: Optional[UUID] = None, *, commit: bool = True
 ) -> Booking:
     now = calendar.local_now(business)
     start = datetime.combine(day, at)
@@ -116,7 +118,7 @@ def book_class(
     price = {"price": float(item.price)} if item and item.price is not None else {}
     return save(
         db, business.id, customer_id, [{"name": session.title, "quantity": people, **price}],
-        Booking(class_session_id=session.id, starts_at=session.starts_at, ends_at=session.ends_at, people=people)
+        Booking(class_session_id=session.id, starts_at=session.starts_at, ends_at=session.ends_at, people=people), commit=commit
     )
 
 
@@ -137,10 +139,13 @@ def give_up(db: Session, business_id: UUID, customer_id: UUID, order_id: UUID):
     db.flush()
 
 
-def save(db: Session, business_id: UUID, customer_id: UUID, items: List[dict], booking: Booking) -> Booking:
+def save(db: Session, business_id: UUID, customer_id: UUID, items: List[dict], booking: Booking, *, commit: bool = True) -> Booking:
     """Nobody has to confirm a booking: the time was checked, and it is taken from this moment on."""
     booking.business_id = business_id
     booking.order = Order(business_id=business_id, customer_id=customer_id, details={"items": items}, status="confirmed")
     db.add(booking)
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return booking

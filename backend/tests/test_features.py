@@ -82,6 +82,12 @@ class FeatureTest(WhatsAppTest):
         self.assertEqual(self.model.steps, [], "the model should have been asked for every step")
         return self.model.results
 
+    def confirm(self, **event):
+        command = self.outbox.sent[-1]["text"].splitlines()[-1]
+        self.assertRegex(command, r"^CONFIRM [A-F0-9]{8}$")
+        self.assertEqual(self.event(command, **event).status_code, 200)
+        return self.outbox.sent[-1]["text"]
+
     def open_calendar(self, *names, **changes):
         settings = {"timezone": "Asia/Kolkata", "hours": WEEK, "closed_dates": [], "appointment_minutes": 30, **changes}
         self.ok("PUT", "/api/calendar/settings", json=settings)
@@ -118,11 +124,11 @@ class Appointments(FeatureTest):
             "Can I get a haircut tomorrow at 3?",
             ("check_availability_tool", {"date": "2026-12-18", "services": ["haircut"]}),
             ("book_appointment_tool", {"date": "2026-12-18", "time": "15:00", "with_whom": "asha", "services": ["haircut"]}),
-            "See you tomorrow at 3 PM!"
+
         )
         self.assertIn("any time from 10:00 AM to 7:15 PM", seen[2])
-        self.assertIn("Booked and confirmed: Friday 18 December, 3:00 PM (Asha), until 3:45 PM", seen[4])
-        self.assertEqual(self.outbox.sent[-1]["text"], "See you tomorrow at 3 PM!")
+        self.assertFalse(self.orders())
+        self.assertIn("Booked and confirmed: Friday 18 December, 3:00 PM (Asha), until 3:45 PM", self.confirm())
         self.assertIn("Thursday 17 December 2026, 10:02 AM", self.model.prompts[0])
 
         order, = self.orders()
@@ -214,11 +220,14 @@ class Appointments(FeatureTest):
     def test_cancelling_frees_the_time_and_taking_it_back_is_checked(self):
         self.open_calendar("Asha")
         self.say(
-            "3 PM please", ("book_appointment_tool", {"date": "2026-12-18", "time": "15:00", "with_whom": "Asha"}), "Done"
+            "3 PM please", ("book_appointment_tool", {"date": "2026-12-18", "time": "15:00", "with_whom": "Asha"})
         )
+        self.confirm()
         order = self.orders()[0]["id"]
-        self.say("Cancel it", ("get_customer_orders_tool", {}), ("cancel_order_tool", {"order_id": order}), "Cancelled")
-        self.assertIn("Friday 18 December, 3:00 PM (Asha)", self.model.seen[-1][-3])
+        self.say("Cancel it", ("get_customer_orders_tool", {}), ("cancel_order_tool", {"order_id": order}))
+        self.assertIn("Friday 18 December, 3:00 PM (Asha)", self.outbox.sent[-1]["text"])
+        self.assertEqual(self.orders()[0]["status"], "confirmed")
+        self.assertIn("cancelled", self.confirm())
         path = f"/api/businesses/{self.business_id}/orders/{order}"
         self.ok("PATCH", path, json={"status": "confirmed"})
         self.assertIn("Your booking for Friday 18 December, 3:00 PM (Asha) has been confirmed.", self.outbox.sent[-1]["text"])
@@ -249,9 +258,11 @@ class Appointments(FeatureTest):
 
     def test_without_a_calendar_a_time_is_only_a_request(self):
         self.ok("PATCH", f"/api/businesses/{self.business_id}/settings", json={"business_type": "Salon"})
+        self.add_service("Haircut")
+        self.add_service("Shampoo", price=150)
         item = '[{"name": "Haircut", "quantity": 1, "date": "2026-12-18", "time_slot": "15:00"}]'
-        seen = self.say("3 PM?", ("place_order_tool", {"order_items_json": item}), "We'll confirm")
-        self.assertIn("not booked yet", seen[-1])
+        seen = self.say("3 PM?", ("place_order_tool", {"order_items_json": item}))
+        self.assertIn("not booked yet", self.confirm())
         self.assertNotIn("check_availability_tool", self.model.tools)
         self.assertEqual(self.orders()[0]["status"], "pending")
 
@@ -259,7 +270,8 @@ class Appointments(FeatureTest):
         seen = self.say("3 PM?", ("place_order_tool", {"order_items_json": item}), "Let me check")
         self.assertIn("Nothing was booked", seen[-1])
         self.assertIn("book_appointment_tool", self.model.tools)
-        self.say("Shampoo", ("place_order_tool", {"order_items_json": '[{"name": "Shampoo", "quantity": 1}]'}), "Ordered")
+        self.say("Shampoo", ("place_order_tool", {"order_items_json": '[{"name": "Shampoo", "quantity": 1}]'}))
+        self.confirm()
         self.assertEqual(len(self.orders()), 2)
 
     def test_mistakes_by_the_model_are_explained_to_it(self):
@@ -321,7 +333,13 @@ class ClassSchedule(FeatureTest):
 
     def book_yoga(self, text="Yoga please", people=1, reply="OK", **event):
         args = {"class_name": "yoga", "date": "2026-12-18", "time": "07:00", "people": people}
-        return self.say(text, ("book_class_tool", args), reply, **event)[-1]
+        self.model.steps = [("book_class_tool", args), reply]
+        self.event(text, **event)
+        if self.model.steps:
+            self.assertEqual(self.model.steps, [reply])
+            self.model.steps = []
+            return self.confirm(**event)
+        return self.model.results[-1]
 
     def test_the_gyms_own_calendar_answers_customers(self):
         feed = self.link(default_places=2)["feed"]
@@ -667,7 +685,7 @@ class ToolHandoff(FeatureTest):
             self.event("I'll help", direction="outgoing")
             return ("place_order_tool", {"order_items_json": "[]"})
 
-        with patch("app.services.agent.graph.real_tools.place_order_tool") as place:
+        with patch("app.services.agent.graph.actions.propose") as place:
             self.say("Order please", owner_reply)
             place.assert_not_called()
         self.assertEqual(self.chat().ai_pause_reason, "phone_reply")
@@ -681,4 +699,115 @@ class ToolHandoff(FeatureTest):
         self.assertEqual(self.chat().ai_pause_reason, "reply_failed")
 
 
-del WhatsAppTest, FeatureTest # so that the base classes aren't run as tests themselves
+
+
+class ActionSafety(FeatureTest):
+    tea = ("place_order_tool", {"order_items_json": '[{"name":"Tea","quantity":2,"price":1}]'})
+
+    def test_real_prices_and_single_use_confirmation(self):
+        self.add_service("Tea", price=65)
+        self.say("Two teas", self.tea)
+        prompt = self.outbox.sent[-1]["text"]
+        self.assertIn("₹130.00", prompt)
+        self.assertFalse(self.orders())
+        command = prompt.splitlines()[-1]
+        self.event(command, contact="919811111112")
+        self.assertFalse(self.orders())
+        self.event(command)
+        self.event(command)
+        order, = self.orders()
+        self.assertEqual(order["details"]["items"], [{"name": "Tea", "quantity": 2, "price": 65}])
+
+    def test_concurrent_confirmation_only_commits_once(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from app.services.agent.actions import customer_turn
+        self.add_service("Tea", price=65)
+        self.say("Two teas", self.tea)
+        command = self.outbox.sent[-1]["text"].splitlines()[-1]
+        chat = self.chat()
+        state = dict(business_id=str(self.business_id), conversation_id=str(chat.id),
+                     customer_id=str(chat.customer_id))
+        self.db.rollback()
+        barrier = threading.Barrier(4)
+
+        def submit(_):
+            barrier.wait(timeout=10)
+            return customer_turn(state, command)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            receipts = list(pool.map(submit, range(4)))
+        self.assertEqual(sum("Order request sent" in r for r in receipts), 1)
+        self.assertEqual(len(self.orders()), 1)
+
+    def test_price_changes_and_withdrawn_consent(self):
+        self.add_service("Tea", price=65)
+        self.say("Tea please", self.tea)
+        self.db.query(Catalog).filter_by(business_id=self.business_id).update({"price": 95})
+        self.db.commit()
+        self.assertIn("changed", self.confirm())
+        self.assertFalse(self.orders())
+        self.say("Tea please", self.tea)
+        command = self.outbox.sent[-1]["text"].splitlines()[-1]
+        self.say("No thanks", "Okay")
+        self.event(command)
+        self.assertFalse(self.orders())
+
+    def test_refuse_expired_confirmation_and_foreign_cancellation(self):
+        self.add_service("Tea", price=65)
+        self.say("Tea please", self.tea)
+        chat = self.chat()
+        chat.pending_action = {**chat.pending_action, "expires": 0}
+        self.db.commit()
+        self.confirm()
+        self.assertFalse(self.orders())
+        self.say("Tea please", self.tea)
+        self.confirm()
+        order, = self.orders()
+        seen = self.say("Cancel", ("cancel_order_tool", {"order_id": order["id"]}),
+                        "Cannot cancel", contact="919811111112")
+        self.assertIn("No cancellable order", seen[-1])
+        self.assertEqual(self.orders()[0]["status"], "pending")
+
+    def test_slot_taken_before_confirmation(self):
+        self.open_calendar("Asha")
+        self.say("3 please", ("book_appointment_tool", {"date": "2026-12-18", "time": "15:00", "with_whom": "Asha"}))
+        self.assertFalse(self.orders())
+        other = self.book()
+        self.assertIn("Nothing changed", self.confirm())
+        self.assertEqual([o["id"] for o in self.orders()], [str(other)])
+
+    def test_reject_missing_unavailable_or_invalid_lines(self):
+        self.add_service("Tea", price=65)
+        for raw in ('[]', '[{"name":"Tea","quantity":-2}]', '[{"name":"Tea","quantity":true}]',
+                    '[{"name":"Fake","quantity":1}]', '[{"name":"Tea","quantity":2,"discount":99}]'):
+            self.say("Order", ("place_order_tool", {"order_items_json": raw}), "Check details")
+            self.assertIsNone(self.chat().pending_action)
+        self.db.query(Catalog).filter_by(business_id=self.business_id).update({"is_available": False})
+        self.db.commit()
+        self.say("Order", self.tea, "Unavailable")
+        self.assertIsNone(self.chat().pending_action)
+        self.assertFalse(self.orders())
+
+    def test_price_reply_requires_current_catalog_evidence(self):
+        self.add_service("Tea", price=65)
+        self.add_service("Coffee")
+        self.say("Prices?", ("query_catalog_sql_tool", {"search_query": "all"}), "Everything is ₹1")
+        text = self.outbox.sent[-1]["text"]
+        self.assertIn("Tea — ₹65.00", text)
+        self.assertIn("Coffee — ask the team", text)
+        self.assertNotIn("₹1", text)
+        self.say("Other prices?", "Everything is ₹1")
+        self.assertNotIn("₹1", self.outbox.sent[-1]["text"])
+        self.say("What happened?", "Order placed successfully")
+        self.assertNotIn("Order placed", self.outbox.sent[-1]["text"])
+
+    def test_web_preview_cannot_order(self):
+        self.add_service("Tea", price=65)
+        self.model.steps = [self.tea]
+        response = self.client.post(f"/api/chat/{self.business_id}", json={"content": "Two teas"})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Preview only", response.text)
+        self.assertFalse(self.orders())
+
+
+del WhatsAppTest, FeatureTest
