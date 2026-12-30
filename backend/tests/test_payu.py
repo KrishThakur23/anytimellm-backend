@@ -47,6 +47,31 @@ class PayUTests(WhatsAppTest):
             amt=fields["amount"], mihpayid=str(int(fields["txnid"], 16)))
         return fields
 
+    def test_live_check_is_private_and_never_activates(self):
+        owner = self.db.query(User).filter_by(business_id=self.business_id).one()
+        self.enterContext(patch.multiple(settings, APP_ENV="production", PAYU_ENV="live",
+                                         PAYU_LIVE_PUBLIC=False, PAYU_CHECK_OWNER_ID=""))
+        payload = dict(self.payload, plan_type="CHECK")
+        self.assertFalse(self.api("GET", API).json()["enabled"])
+        self.assertEqual(self.api("POST", API+"/checkout", json=payload).status_code, 403)
+        settings.PAYU_CHECK_OWNER_ID = str(owner.id)
+        self.assertTrue(self.api("GET", API).json()["check_only"])
+        self.assertEqual(self.api("POST", API+"/checkout", json=self.payload).status_code, 403)
+        result = self.api("POST", API+"/checkout", json=payload).json()
+        self.assertEqual(result["action"], "https://secure.payu.in/_payment")
+        fields = result["fields"]
+        self.assertEqual(fields["amount"], "1.00")
+        txn = fields["txnid"]
+        self.lookup.return_value = dict(txnid=txn, status="success", unmappedstatus="captured",
+                                        amt="1.00", mihpayid="12345")
+        self.assertEqual(payu.reconcile(txn), "paid")
+        self.assertFalse(self.api("GET", API).json()["can_checkout"])
+        self.assertEqual(self.api("POST", API+"/checkout", json=payload).status_code, 409)
+        settings.PAYU_LIVE_PUBLIC = True
+        self.assertEqual(self.api("POST", API+"/checkout", json=payload).status_code, 403)
+        self.assertEqual(self.db.query(SubscriptionHistory).filter_by(business_id=self.business_id).count(), 0)
+        self.assertFalse(self.db.query(Subscription).filter_by(business_id=self.business_id, status="active").first())
+
     def test_capture_return_webhook_and_replay(self):
         form = self.start(plan_type="GROWTH", months=12)
         self.assertEqual(form["amount"], "28788.00")

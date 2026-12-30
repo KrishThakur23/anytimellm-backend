@@ -98,6 +98,13 @@ class WhatsAppTest(unittest.TestCase):
                                  subscription_start_date=now, subscription_end_date=now+timedelta(days=30)))
         self.db.commit()
 
+    def link_inbox(self):
+        from app.models import MetaConnection
+        ident = str(self.business_id.int)[:14]
+        self.db.add(MetaConnection(business_id=self.business_id, waba=ident, phone_id=ident,
+                                   phone=ident, encrypted_token="stub", active=True))
+        self.db.commit()
+
     def make_business(self):
         business = Business(name="Shop", api_settings={})
         self.db.add(business)

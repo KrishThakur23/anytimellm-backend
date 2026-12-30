@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     META_GRAPH_VERSION: str = "v27.0"
     META_SIGNUP_VERSION: str = "v4"
     PAYU_ENABLED: bool = False
+    PAYU_LIVE_PUBLIC: bool = False
+    PAYU_CHECK_OWNER_ID: str = ""
     PAYU_ENV: str = "test"
     PAYU_KEY: str = ""
     PAYU_SALT: str = ""

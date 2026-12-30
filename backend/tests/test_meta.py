@@ -66,6 +66,22 @@ class Coexistence(WhatsAppTest):
         self.assertEqual(len(self.asked), 1)
         self.assertEqual(self.transcript()[0], ("customer", "hello"))
 
+    def test_disconnect_hides_history_even_after_relink(self):
+        self.assertEqual(self.connect().status_code, 200)
+        self.graph.side_effect = [{"messages": [{"id": "sent"+self.phone}]}]
+        self.assertEqual(self.notify().status_code, 200)
+        chat = self.chat()
+        path = f"/api/businesses/{self.business_id}/chats"
+        history = f"{path}/{chat.id}/history?before={chat.messages[-1].id}"
+        self.assertEqual(self.api("GET", path).json()["total"], 1)
+        self.assertEqual(self.api("DELETE", API).status_code, 200)
+        self.assertEqual(self.api("GET", path).json()["total"], 0)
+        self.assertEqual(self.api("GET", history).status_code, 404)
+        self.graph.side_effect = [{"access_token": "private"}, {"data": [self.device]}, {"success": True}]
+        self.assertEqual(self.connect().status_code, 200)
+        self.assertEqual(self.api("GET", path).json()["total"], 0)
+        self.assertEqual(self.api("GET", history).status_code, 404)
+
     def test_failed_delivery_pauses_once_without_resending(self):
         self.assertEqual(self.connect().status_code, 200)
         mid = "sent"+self.phone

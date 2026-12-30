@@ -107,6 +107,7 @@ class IncomingMessages(WhatsAppTest):
         self.assertEqual(len(self.asked), 1, "an old exchange no longer counts")
 
     def test_resume_button_beats_an_earlier_phone_reply(self):
+        self.link_inbox()
         self.event("Hi")
         self.event("Hello from my phone", direction="outgoing")
         path = f"/api/businesses/{self.business_id}/chats/{self.chat().id}"

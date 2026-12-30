@@ -10,7 +10,7 @@ from typing import List
 
 from sqlalchemy import func, select, true, tuple_
 from app.database import request_db
-from app.models import Booking, Business, CalendarSettings, Catalog, Order, Conversation, Message, Document
+from app.models import MetaConnection, Booking, Business, CalendarSettings, Catalog, Order, Conversation, Message, Document
 from app.schemas import BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
 from app.services import calendar
 from app.services.leads import record_human_reply
@@ -429,6 +429,8 @@ def chat_history(business_id: UUID, conversation_id: UUID, before: UUID,
                  current_user=Depends(get_current_user), db: Session = request_db):
     if current_user.business_id != business_id:
         raise HTTPException(status_code=403, detail="Not authorized.")
+    if not db.query(MetaConnection.business_id).filter_by(business_id=business_id, active=True).first():
+        raise HTTPException(404, "Message not found.")
     cursor = db.query(Message).join(Conversation).filter(
         Conversation.business_id == business_id, Conversation.channel == "whatsapp",
         Message.conversation_id == conversation_id, Message.id == before,
@@ -462,6 +464,8 @@ def get_business_chats(
 def _chat_page(db, current_user, business_id, page, limit):
     if current_user.business_id != business_id:
         raise HTTPException(status_code=403, detail="Not authorized to access this business.")
+    if not db.query(MetaConnection.business_id).filter_by(business_id=business_id, active=True).first():
+        return {"items": [], "total": 0, "page": page, "limit": limit}
     total = db.scalar(
         select(func.count(Conversation.id)).select_from(Business)
         .outerjoin(Conversation, (Conversation.business_id == Business.id) & (Conversation.channel == "whatsapp"))
@@ -641,9 +645,11 @@ def update_conversation_status(
     if not biz:
         raise HTTPException(status_code=404, detail="Business not found.")
         
+    if not db.query(MetaConnection.business_id).filter_by(business_id=business_id, active=True).first():
+        raise HTTPException(404, detail="Conversation not found.")
     conv = db.query(Conversation).filter(
         Conversation.id == conversation_id,
-        Conversation.business_id == business_id
+        Conversation.business_id == business_id, Conversation.channel == "whatsapp"
     ).first()
     if not conv:
         raise HTTPException(status_code=404, detail="Conversation not found.")

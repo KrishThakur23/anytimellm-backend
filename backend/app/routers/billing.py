@@ -20,7 +20,7 @@ router = APIRouter(prefix="/api/billing", tags=["Billing"])
 
 class Checkout(BaseModel, extra="forbid"):
     business_id: UUID
-    plan_type: Literal["STARTER", "GROWTH"]
+    plan_type: Literal["STARTER", "GROWTH", "CHECK"]
     months: Literal[1, 12]
     firstname: str = Field(min_length=1, max_length=50, pattern=r"^[A-Za-z][A-Za-z .'-]*$")
     phone: str = Field(pattern=r"^[6-9][0-9]{9}$")
@@ -30,7 +30,7 @@ class Checkout(BaseModel, extra="forbid"):
 def checkout_state(response: Response, txnid: str | None = None,
                    user=Depends(get_current_user), db: Session = request_db):
     response.headers["Cache-Control"] = "no-store"
-    if not settings.PAYU_ENABLED or user.role != "owner":
+    if not settings.PAYU_ENABLED or not payu.allowed(user):
         return {"enabled": False}
     payu.validate_config()
     query = db.query(PayUOrder).filter_by(business_id=user.business_id, environment=settings.PAYU_ENV)
@@ -39,9 +39,12 @@ def checkout_state(response: Response, txnid: str | None = None,
     order = query.order_by(PayUOrder.created_at.desc()).first()
     from app.services.permissions import check_subscription_expiry
     business_id = user.business_id
-    sub = check_subscription_expiry(db, business_id)
+    if payu.restricted():
+        can_checkout = db.query(PayUOrder.txnid).filter_by(business_id=business_id, environment="live", plan="CHECK", status="paid").first() is None
+    else:
+        can_checkout = check_subscription_expiry(db, business_id).status in payu.ELIGIBLE
     result = {"enabled": True, "environment": settings.PAYU_ENV, "business_id": business_id,
-              "can_checkout": sub.status in payu.ELIGIBLE,
+              "can_checkout": can_checkout, "check_only": payu.restricted(),
             "payment": {"txnid": order.txnid, "status": order.status,
                         "plan": order.plan, "months": order.months, "amount": order.amount_paise}
             if order else None}

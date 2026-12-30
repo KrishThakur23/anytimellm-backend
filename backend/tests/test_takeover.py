@@ -27,6 +27,7 @@ class Handoff(WhatsAppTest):
         self.assertEqual(len(self.asked), 1)
 
     def test_manual_pause_overrides_phone_expiry(self):
+        self.link_inbox()
         self.event("Hi")
         self.event("Hello", direction="outgoing", ago=7200)
         path = f"/api/businesses/{self.business_id}/chats/{self.chat().id}"

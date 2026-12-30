@@ -43,6 +43,7 @@ class Reliability(WhatsAppTest):
         self.assertEqual(self.api("GET", path).status_code, 401)
 
     def test_chat_list_limits_each_history_and_preserves_empty_chats(self):
+        self.link_inbox()
         path = f"/api/businesses/{self.business_id}/chats"
         self.assertEqual(self.api("GET", path).json()["total"], 0)
         now = datetime.utcnow()
@@ -65,6 +66,7 @@ class Reliability(WhatsAppTest):
                              [f"{size}-{i}" for i in range(max(0, size-30), size)])
 
     def test_chat_history_pages_are_disjoint_and_scoped(self):
+        self.link_inbox()
         self.event("First", ago=7200)
         chat_id = self.chat().id
         now = datetime.utcnow()

@@ -6,7 +6,8 @@ from fastapi import HTTPException, Request
 from sqlalchemy.exc import IntegrityError
 from app.rate_limits import limiter
 from app.config import settings
-from app.models import MetaConnection, MetaInbox
+from app.models import MetaConnection, MetaInbox, Conversation
+from app.services.pubsub import chat_pubsub
 from app.services import meta_cloud
 from sqlalchemy.orm import Session
 
@@ -33,6 +34,13 @@ def get_whatsapp_status(current_user: User = Depends(get_current_user), db: Sess
     return meta_cloud.status(link) if link else {"status": "unlinked"}
 
 
+def archive_chats(db, business_id):
+    # Never reuse a previous number's threads for a newly connected number.
+    db.query(Conversation).filter_by(business_id=business_id, channel="whatsapp").update(
+        {"channel": "whatsapp_archived", "status": "closed", "pending_action": None}
+    )
+
+
 @router.delete("")
 def unlink_whatsapp(current_user: User = Depends(get_current_user), db: Session = request_db):
     owner(current_user)
@@ -41,8 +49,11 @@ def unlink_whatsapp(current_user: User = Depends(get_current_user), db: Session 
         if link.busy_until and link.busy_until > datetime.utcnow():
             raise HTTPException(409, "Signup is in progress. Try again shortly.")
         db.query(MetaInbox).filter_by(generation=link.generation).delete()
+        business_id = link.business_id
+        archive_chats(db, business_id)
         db.delete(link)
         db.commit()
+        chat_pubsub.publish(str(business_id), "refresh")
     return {"status": "unlinked"}
 
 
@@ -83,6 +94,8 @@ async def finish_meta(request: Request, payload: MetaSignup, current_user: User 
                           waba=payload.waba_id, encrypted_token=key.encrypt(token.encode()).decode())
     db.add(link)
     try:
+        db.flush()
+        archive_chats(db, business_id)
         db.commit()
     except IntegrityError:
         db.rollback()

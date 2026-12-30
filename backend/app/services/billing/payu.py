@@ -46,6 +46,14 @@ def validate_config():
             raise RuntimeError("Use public HTTPS origins without paths for PayU.")
 
 
+def restricted():
+    return settings.PAYU_ENV == "live" and not settings.PAYU_LIVE_PUBLIC
+
+
+def allowed(user):
+    return user.role == "owner" and (not restricted() or str(user.id) == settings.PAYU_CHECK_OWNER_ID)
+
+
 def digest(parts):
     return hashlib.sha512("|".join(parts).encode()).hexdigest()
 
@@ -53,7 +61,7 @@ def digest(parts):
 def fields_for(order, email, first_name, phone):
     callback = settings.PAYU_API_ORIGIN + "/api/billing/payu/return"
     fields = dict(key=settings.PAYU_KEY, txnid=order.txnid, amount=f"{order.amount_paise / 100:.2f}",
-                  productinfo=f"AnytimeLLM {order.plan} {order.months} month",
+                  productinfo="AnytimeLLM payment check" if order.plan == "CHECK" else f"AnytimeLLM {order.plan} {order.months} month",
                   firstname=first_name, email=email, phone=phone, surl=callback, furl=callback)
     fields["hash"] = digest([fields.get(k, "") for k in HASH_FIELDS] + [""] * 5 + [settings.PAYU_SALT])
     return fields
@@ -73,20 +81,25 @@ def verify_callback(fields):
 
 def new_checkout(db, user, payload):
     validate_config()
+    check = restricted()
+    if not allowed(user) or check != (payload.plan_type == "CHECK") or (check and payload.months != 1):
+        raise HTTPException(403, "Checkout unavailable for this account or payment type.")
     business_id, email = user.business_id, user.email
     if "|" in email:
         raise HTTPException(422, "Use an account email without a pipe character.")
-    sub = check_subscription_expiry(db, business_id)
-    if sub.status not in ELIGIBLE:
+    if check and db.query(PayUOrder.txnid).filter_by(
+            business_id=business_id, environment="live", plan="CHECK", status="paid").first():
+        raise HTTPException(409, "Payment check already completed.")
+    if not check and check_subscription_expiry(db, business_id).status not in ELIGIBLE:
         raise HTTPException(409, "An active or restricted plan cannot be replaced. Renew after expiry.")
     if db.query(PayUOrder.txnid).filter_by(business_id=business_id, status="review").first():
         raise HTTPException(409, "Contact support about the previous payment before paying again.")
-    if not db.get(PlanEntitlement, payload.plan_type):
+    if not check and not db.get(PlanEntitlement, payload.plan_type):
         raise HTTPException(409, "Plan limits have not been configured.")
     now = now_utc()
     order = PayUOrder(txnid=secrets.token_hex(10), business_id=business_id, open_business=business_id,
                       environment=settings.PAYU_ENV, plan=payload.plan_type, months=payload.months,
-                      amount_paise=PRICES[payload.plan_type, payload.months], created_at=now,
+                      amount_paise=100 if check else PRICES[payload.plan_type, payload.months], created_at=now,
                       next_check=now+timedelta(minutes=2))
     form = fields_for(order, email, payload.firstname, payload.phone)
     db.add(order)
@@ -138,6 +151,16 @@ def apply(db, order, detail, now):
         order.status = "review"
         return
     state = (detail.get("status"), detail.get("unmappedstatus"))
+    if order.plan == "CHECK":
+        if state == ("success", "captured"):
+            order.payment_id = str(detail["mihpayid"])
+            if order.status == "pending":
+                order.status, order.open_business = "paid", None
+            else:
+                order.status = "review"
+        elif state == ("failure", "failed") and order.status == "pending":
+            order.status, order.open_business = "failed", None
+        return
     if state == ("failure", "failed"):
         if order.status != "pending":
             return
