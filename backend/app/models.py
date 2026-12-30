@@ -107,6 +107,7 @@ class Message(Base):
     conversation_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
     sender: Mapped[str] = mapped_column(String(50), nullable=False) # 'customer' or 'agent'
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    delivery_failed: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     # '<business id>:<WhatsApp message id>'. The column keeps its old name so existing databases need no migration.
     external_message_id: Mapped[Optional[str]] = mapped_column("meta_message_id", String(255), unique=True, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)

@@ -401,7 +401,7 @@ def recent_messages(db, conversation_ids):
     """Limit each thread before combining results. Never fetch the entire transcript."""
     if not conversation_ids:
         return {}
-    columns = (Message.id, Message.conversation_id, Message.sender, Message.content, Message.created_at)
+    columns = (Message.id, Message.conversation_id, Message.sender, Message.content, Message.created_at, Message.delivery_failed)
     newest = (Message.created_at.desc(), Message.id.desc())
     if db.get_bind().dialect.name == "postgresql":
         # One bounded index scan per chat, including one extra row for has_older.

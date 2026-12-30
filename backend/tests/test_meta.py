@@ -46,10 +46,65 @@ class Coexistence(WhatsAppTest):
                    "timestamp": str(int(time.time())), "type": "text", "text": {"body": "Hi"}}
         value = {"metadata": {"phone_number_id": self.device["id"]},
                  "message_echoes" if outgoing else "messages": [message]}
+        return self.post_value(value, field, valid)
+
+    def post_value(self, value, field="messages", valid=True):
         raw = json.dumps({"object": "whatsapp_business_account", "entry": [
             {"id": self.phone, "changes": [{"field": field, "value": value}]}]}).encode()
         signature = hmac.digest(b"secret", raw, "sha256").hex() if valid else "bad"
         return self.client.post(HOOK, content=raw, headers={"X-Hub-Signature-256": "sha256="+signature})
+
+    def test_bad_sibling_does_not_discard_valid_message(self):
+        self.assertEqual(self.connect().status_code, 200)
+        self.graph.side_effect = [{"messages": [{"id": "sent"+self.phone}]}]
+        good = {"from": CUSTOMER, "id": "valid"+self.phone, "timestamp": str(int(time.time())),
+                "type": "text", "text": {"body": "hello"}}
+        value = {"metadata": {"phone_number_id": self.device["id"]},
+                 "messages": [dict(good, timestamp="bad"), good, None]}
+        for _ in range(2):
+            self.assertEqual(self.post_value(value).status_code, 200)
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.transcript()[0], ("customer", "hello"))
+
+    def test_failed_delivery_pauses_once_without_resending(self):
+        self.assertEqual(self.connect().status_code, 200)
+        mid = "sent"+self.phone
+        self.graph.side_effect = [{"messages": [{"id": mid}]}]
+        self.assertEqual(self.notify().status_code, 200)
+        value = {"metadata": {"phone_number_id": self.device["id"]},
+                 "statuses": [{"id": mid, "status": "failed", "errors": [{"code": 131047}]}]}
+        self.assertEqual(self.post_value(value, valid=False).status_code, 403)
+        self.assertFalse(self.chat().is_ai_paused)
+        self.assertEqual(self.post_value(value).status_code, 200)
+        chat = self.chat()
+        self.assertEqual(chat.ai_pause_reason, "delivery_failed")
+        page = self.api("GET", f"/api/businesses/{self.business_id}/chats").json()
+        self.assertTrue(page["items"][0]["messages"][-1]["delivery_failed"])
+        chat.is_ai_paused = False
+        chat.ai_pause_reason = None
+        self.db.commit()
+        self.assertEqual(self.post_value(value).status_code, 200)
+        self.assertFalse(self.chat().is_ai_paused)
+        self.assertEqual(self.graph.call_count, 4)
+
+    def test_early_failure_is_rechecked_without_resending(self):
+        self.assertEqual(self.connect().status_code, 200)
+        mid = "early"+self.phone
+        value = {"metadata": {"phone_number_id": self.device["id"]},
+                 "statuses": [{"status": "failed", "id": mid}]}
+        for _ in range(2):
+            self.assertEqual(self.post_value(value).status_code, 200)
+        self.graph.side_effect = [{"messages": [{"id": mid}]}]
+        self.assertEqual(self.notify().status_code, 200)
+        self.assertFalse(self.chat().is_ai_paused)
+        generation = self.db.get(MetaConnection, self.business_id).generation
+        pending = self.db.query(MetaInbox).filter_by(generation=generation).one()
+        pending.available_at = datetime.utcnow()
+        self.db.commit()
+        asyncio.run(meta.recover_inbox())
+        self.assertEqual(self.chat().ai_pause_reason, "delivery_failed")
+        self.assertEqual(self.graph.call_count, 4)
+        self.assertEqual(self.db.query(MetaInbox).filter_by(generation=generation).count(), 0)
 
     def test_failed_message_write_is_retried_once(self):
         self.assertEqual(self.connect().status_code, 200)

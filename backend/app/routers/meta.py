@@ -16,7 +16,9 @@ from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
 from app.database import SessionLocal, engine
-from app.models import MetaConnection, MetaInbox, Message
+from app.models import MetaConnection, MetaInbox, Message, Conversation
+from app.services.conversations import pause_ai
+from app.services.pubsub import chat_pubsub
 from app.routers import webhook
 from app.services import meta_cloud
 
@@ -34,27 +36,78 @@ def verify(request: Request):
 
 
 def normalize(business_id, value, outgoing):
-    names = {c.get("wa_id"): (c.get("profile") or {}).get("name") for c in value.get("contacts", [])}
-    messages = value.get("message_echoes", value.get("messages", [])) if outgoing else value.get("messages", [])
-    for item in messages:
-        contact = item.get("to" if outgoing else "from", "")
-        kind = item.get("type")
-        if kind in ("reaction", "system") or not re.fullmatch(r"[1-9][0-9]{6,14}", contact):
+    names = {}
+    for c in value.get("contacts") or []:
+        if isinstance(c, dict) and isinstance(c.get("profile"), dict):
+            name = c["profile"].get("name")
+            if isinstance(name, str) and isinstance(c.get("wa_id"), str):
+                names[c["wa_id"]] = name.replace("\x00", "")[:255]
+    messages = value.get("message_echoes", value.get("messages")) if outgoing else value.get("messages")
+    for item in messages or []:
+        try:
+            contact = item.get("to" if outgoing else "from", "")
+            kind = item.get("type")
+            if kind in ("reaction", "system") or not re.fullmatch(r"[1-9][0-9]{6,14}", contact):
+                continue
+            text = (item.get("text") or {}).get("body") if kind == "text" else None
+            if kind in ("image", "video", "document"):
+                text = (item.get(kind) or {}).get("caption")
+            sent = int(item["timestamp"])
+            if not 0 < sent <= time.time() + 300:
+                continue
+            event = webhook.WhatsAppEvent(
+                business_id=business_id, contact=contact, contact_name=names.get(contact),
+                direction="outgoing" if outgoing else "incoming", message_id=item["id"],
+                text=text or "[Attachment]", typed=bool(text), sent_at=sent
+            )
+            if "\x00" in event.message_id or "\x00" in event.text:
+                raise ValueError("Invalid character")
+        except (KeyError, AttributeError, ValueError, TypeError, OverflowError):
+            logger.warning("Skipped malformed WhatsApp message in signed batch")
             continue
-        text = (item.get("text") or {}).get("body") if kind == "text" else None
-        if kind in ("image", "video", "document"):
-            text = (item.get(kind) or {}).get("caption")
-        sent = int(item["timestamp"])
-        if not 0 < sent <= time.time() + 300:
-            continue
-        yield webhook.WhatsAppEvent(
-            business_id=business_id, contact=contact, contact_name=names.get(contact),
-            direction="outgoing" if outgoing else "incoming", message_id=item["id"],
-            text=text or "[Attachment]", typed=bool(text), sent_at=sent
-        )
+        yield event
 
 
-def enqueue(db, data):
+def record_failure(db, link, mid):
+    if not isinstance(mid, str) or not 1 <= len(mid) <= 200 or "\x00" in mid:
+        return False
+    pair = (db.query(Message, Conversation).join(Conversation)
+            .filter(Message.external_message_id == f"{link.business_id}:{mid}",
+                    Message.sender == "agent", Conversation.channel == "whatsapp",
+                    Conversation.business_id == link.business_id)
+            .with_for_update().first())
+    if not pair:
+        return None
+    message, chat = pair
+    if message.delivery_failed:
+        return False
+    message.delivery_failed = True
+    # Late failures still belong in history, but a newer reply supersedes them.
+    newer = db.query(Message.id).filter(
+        Message.conversation_id == chat.id, Message.sender == "agent",
+        tuple_(Message.created_at, Message.id) > tuple_(message.created_at, message.id)
+    ).first()
+    if not newer and chat.status == "active" and not chat.is_ai_paused:
+        pause_ai(chat, "delivery_failed")
+    return True
+
+
+def defer_failure(db, link, mid):
+    # A status can arrive before the send transaction commits. Recheck the ID
+    # once without replaying any WhatsApp send or blocking a contact's lane.
+    key = f"failure:{link.generation}:{mid}"
+    try:
+        with db.begin_nested():
+            db.add(MetaInbox(id=key, outgoing=True, generation=link.generation,
+                             available_at=datetime.utcnow() + timedelta(seconds=30),
+                             payload={"failed_id": mid}))
+            db.flush()
+    except IntegrityError:
+        if not db.get(MetaInbox, key):
+            raise
+
+
+def enqueue(db, data, refresh):
     directions = set()
     if data.get("object") != "whatsapp_business_account":
         return directions
@@ -69,10 +122,17 @@ def enqueue(db, data):
             ).first()
             if not link:
                 continue
-            for status in value.get("statuses", []):
-                if status.get("status") == "failed":
-                    code = (status.get("errors") or [{}])[0].get("code")
-                    link.error_code = meta_cloud.GraphError(code).code
+            for status in value.get("statuses") or []:
+                if isinstance(status, dict) and status.get("status") == "failed":
+                    errors = status.get("errors")
+                    error = errors[0] if isinstance(errors, list) and errors else None
+                    code = error.get("code") if isinstance(error, dict) else None
+                    link.error_code = meta_cloud.GraphError(code).code[:32]
+                    changed = record_failure(db, link, status.get("id"))
+                    if changed is None:
+                        defer_failure(db, link, status["id"])
+                    elif changed:
+                        refresh.add(str(link.business_id))
             for event in normalize(link.business_id, value, change["field"] == "smb_message_echoes"):
                 key = webhook.external_id(event)
                 if db.query(Message.id).filter_by(external_message_id=key).first():
@@ -92,8 +152,11 @@ def enqueue(db, data):
 
 def persist(raw):
     with SessionLocal() as db:
-        directions = enqueue(db, json.loads(raw))
+        refresh = set()
+        directions = enqueue(db, json.loads(raw), refresh)
         db.commit()
+        for business in refresh:
+            chat_pubsub.publish(business)
         return directions
 
 
@@ -188,16 +251,24 @@ async def process_batch(outgoing):
                 continue
             ctx = meta_cloud.source.set(generation)
             try:
-                event = webhook.WhatsAppEvent.model_validate(payload)
-                link = db.get(MetaConnection, event.business_id)
-                if link and link.active and link.generation == generation:
-                    db.info["inbox_claim"] = (key, generation, attempt)
-                    db.info["reply_stage"] = payload.get("_reply_stage")
-                    tasks = BackgroundTasks()
-                    await webhook.process_event(event, tasks, db)
-                    await tasks()
+                refresh = None
+                if "failed_id" in payload:
+                    link = db.query(MetaConnection).filter_by(generation=generation, active=True).first()
+                    if link and record_failure(db, link, payload["failed_id"]):
+                        refresh = str(link.business_id)
+                else:
+                    event = webhook.WhatsAppEvent.model_validate(payload)
+                    link = db.get(MetaConnection, event.business_id)
+                    if link and link.active and link.generation == generation:
+                        db.info["inbox_claim"] = (key, generation, attempt)
+                        db.info["reply_stage"] = payload.get("_reply_stage")
+                        tasks = BackgroundTasks()
+                        await webhook.process_event(event, tasks, db)
+                        await tasks()
                 db.query(MetaInbox).filter_by(id=key, generation=generation, attempts=attempt).delete()
                 db.commit()
+                if refresh:
+                    chat_pubsub.publish(refresh)
             except Exception as exc:
                 db.rollback()
                 logger.error("Meta inbox processing failed (%s)", type(exc).__name__)

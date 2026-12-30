@@ -87,6 +87,7 @@ async def lifespan(app: FastAPI):
             safe_add_column("conversations", "is_ai_paused", "BOOLEAN DEFAULT FALSE")
             safe_add_column("conversations", "ai_pause_reason", "VARCHAR(100)")
             safe_add_column("conversations", "ai_paused_at", "TIMESTAMP WITH TIME ZONE")
+            safe_add_column("messages", "delivery_failed", "BOOLEAN")
             safe_add_column("messages", "meta_message_id", "VARCHAR(255) UNIQUE")
             safe_add_column("businesses", "business_type", "VARCHAR(50)")
             safe_add_column("businesses", "onboarding_status", "VARCHAR(50) DEFAULT 'pending'")

@@ -96,6 +96,7 @@ class OrderOut(BaseModel):
 
 # WhatsApp Chats
 class MessageOut(BaseModel):
+    delivery_failed: bool | None = None
     id: UUID
     conversation_id: UUID
     sender: str  # 'customer' or 'agent'
