@@ -13,6 +13,7 @@ from urllib.request import urlopen
 
 BACKEND = Path(__file__).resolve().parents[1] / "backend"
 ISSUES = {
+    "payments": "PayU order requires review or has been pending for over 45 minutes",
     "backup": "Database backup, restore check or configured S3 upload failed or overdue",
     "local": "Backend health check failed on EC2",
     "public": "Public HTTPS API health check failed",

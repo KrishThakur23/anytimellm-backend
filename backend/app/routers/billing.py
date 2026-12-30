@@ -34,17 +34,23 @@ def checkout_state(response: Response, txnid: str | None = None,
         return {"enabled": False}
     payu.validate_config()
     query = db.query(PayUOrder).filter_by(business_id=user.business_id, environment=settings.PAYU_ENV)
+    if not payu.restricted():
+        query = query.filter(PayUOrder.plan != "CHECK")
+    blocker = query.filter(PayUOrder.status.in_(("review", "pending"))).order_by(
+        PayUOrder.status.desc(), PayUOrder.created_at.desc()).first()
     if txnid:
         query = query.filter_by(txnid=txnid)
-    order = query.order_by(PayUOrder.created_at.desc()).first()
+    order = blocker or query.order_by(PayUOrder.created_at.desc()).first()
     from app.services.permissions import check_subscription_expiry
     business_id = user.business_id
     if payu.restricted():
         can_checkout = db.query(PayUOrder.txnid).filter_by(business_id=business_id, environment="live", plan="CHECK", status="paid").first() is None
     else:
-        can_checkout = check_subscription_expiry(db, business_id).status in payu.ELIGIBLE
+        sub = check_subscription_expiry(db, business_id)
+        can_checkout = sub.status in payu.ELIGIBLE
     result = {"enabled": True, "environment": settings.PAYU_ENV, "business_id": business_id,
-              "can_checkout": can_checkout, "check_only": payu.restricted(),
+              "can_checkout": can_checkout and blocker is None,
+              "active_until": sub.subscription_end_date if not payu.restricted() and sub.status == "active" else None, "check_only": payu.restricted(),
             "payment": {"txnid": order.txnid, "status": order.status,
                         "plan": order.plan, "months": order.months, "amount": order.amount_paise}
             if order else None}
@@ -67,7 +73,12 @@ async def callback(request):
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/x-www-form-urlencoded":
         raise HTTPException(415, "Expected a PayU form.")
     try:
-        pairs = parse_qsl((await request.body()).decode(), keep_blank_values=True,
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > 65536:
+                raise HTTPException(413, "Callback too large.")
+            body.extend(chunk)
+        pairs = parse_qsl(body.decode(), keep_blank_values=True,
                           max_num_fields=128, errors="strict")
     except ValueError:
         raise HTTPException(400, "Invalid callback.") from None

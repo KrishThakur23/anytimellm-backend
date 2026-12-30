@@ -125,7 +125,7 @@ def lookup(txnid):
     detail = result["transaction_details"].get(txnid)
     if not isinstance(detail, dict):
         raise ValueError("Missing transaction")
-    if detail.get("status") == "Not Found":
+    if detail.get("status") == "Not Found" and str(result.get("status")) == "0":
         return None
     if str(result.get("status")) != "1":
         raise ValueError("Verification unavailable")
@@ -143,7 +143,7 @@ def matches(order, detail):
 
 def apply(db, order, detail, now):
     if detail is None:
-        if now - utc(order.created_at) >= timedelta(minutes=30):
+        if order.status == "pending" and now - utc(order.created_at) >= timedelta(minutes=30):
             order.status = "expired"
             order.open_business = None
         return
@@ -151,6 +151,11 @@ def apply(db, order, detail, now):
         order.status = "review"
         return
     state = (detail.get("status"), detail.get("unmappedstatus"))
+    if state[0] == "failure" and state[1] in ("userCancelled", "bounced", "dropped"):
+        # A cancelled checkout must never grant renewal grace.
+        if order.status == "pending":
+            order.status, order.open_business = "failed", None
+        return
     if order.plan == "CHECK":
         if state == ("success", "captured"):
             order.payment_id = str(detail["mihpayid"])
@@ -204,6 +209,14 @@ def reconcile(txnid):
     try:
         detail = lookup(txnid)
     except (httpx.HTTPError, ValueError):
+        with SessionLocal.begin() as db:
+            order = db.get(PayUOrder, txnid, with_for_update=True)
+            if order.status != "pending":
+                return order.status
+            if now_utc() - utc(order.created_at) >= timedelta(days=1):
+                order.status, order.next_check = "review", None
+                logger.error("PayU verification unavailable for a day: %s", txnid)
+                return "review"
         raise HTTPException(503, "Payment verification pending.") from None
     with SessionLocal() as db:
         order = db.get(PayUOrder, txnid, with_for_update=True)
@@ -213,7 +226,12 @@ def reconcile(txnid):
         apply(db, order, detail, now)
         if order.status == "pending" and now - utc(order.created_at) >= timedelta(days=1):
             order.status = "review"
-        order.next_check = now+timedelta(minutes=3) if order.status == "pending" else None
+        order.next_check = None
+        if order.status == "pending":
+            order.next_check = now + timedelta(minutes=3)
+        elif order.status in ("expired", "failed") and now - utc(order.created_at) < timedelta(days=1):
+            # Catch late debits even when neither the browser nor the webhook returns.
+            order.next_check = now + timedelta(hours=1)
         status = order.status
         try:
             db.commit()

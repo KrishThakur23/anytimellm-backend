@@ -6,7 +6,7 @@ from sqlalchemy import select, text
 
 from app.config import settings
 from app.database import engine
-from app.models import MetaInbox
+from app.models import MetaInbox, PayUOrder
 from app.services.meta_cloud import ready
 
 
@@ -16,6 +16,14 @@ def probe():
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
             checks["database"] = True
+            if settings.PAYU_ENABLED:
+                overdue = datetime.now(timezone.utc) - timedelta(minutes=45)
+                attention = select(PayUOrder.status).where(
+                    PayUOrder.environment == settings.PAYU_ENV,
+                    (PayUOrder.status == "review") |
+                    ((PayUOrder.status == "pending") & (PayUOrder.created_at < overdue))
+                ).limit(1)
+                checks["payments"] = connection.execute(attention).first() is None
             if settings.META_COEXISTENCE_ENABLED:
                 checks["meta"] = bool(ready())
                 cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=10)

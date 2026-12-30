@@ -185,3 +185,41 @@ class PayUTests(WhatsAppTest):
             results = list(workers.map(payu.reconcile, [form["txnid"]]*4))
         self.assertEqual(results, ["paid"]*4)
         self.assertEqual(self.db.query(SubscriptionHistory).filter_by(business_id=self.business_id).count(), 1)
+
+    def test_live_public_subscription_and_no_check_bypass(self):
+        self.enterContext(patch.multiple(settings, APP_ENV="production", PAYU_ENV="live",
+                                         PAYU_LIVE_PUBLIC=True))
+        self.assertEqual(self.api("POST", API+"/checkout", json=dict(self.payload, plan_type="CHECK")).status_code, 403)
+        response = self.api("POST", API+"/checkout", json=self.payload).json()
+        self.assertEqual(response["action"], "https://secure.payu.in/_payment")
+        txn = response["fields"]["txnid"]
+        self.assertEqual(response["fields"]["amount"], "999.00")
+        state = self.api("GET", API+"?txnid=old").json()
+        self.assertFalse(state["can_checkout"])
+        self.assertEqual(state["payment"]["txnid"], txn)
+        self.lookup.return_value = dict(txnid=txn, amt="999", status="success",
+                                        unmappedstatus="captured", mihpayid=str(int(txn, 16)))
+        self.assertEqual(payu.reconcile(txn), "paid")
+        state = self.api("GET", API).json()
+        self.assertTrue(state["active_until"])
+        self.assertFalse(state["can_checkout"])
+        self.assertEqual(self.api("POST", API+"/checkout", json=self.payload).status_code, 409)
+
+    def test_cancel_then_retry_and_late_capture(self):
+        form = self.start()
+        self.lookup.return_value.update(status="failure", unmappedstatus="userCancelled")
+        self.assertEqual(payu.reconcile(form["txnid"]), "failed")
+        self.assertTrue(self.api("GET", API).json()["can_checkout"])
+        self.assertIsNotNone(self.db.get(PayUOrder, form["txnid"]).next_check)
+        self.lookup.return_value.update(status="success", unmappedstatus="captured")
+        self.assertEqual(payu.reconcile(form["txnid"]), "review")
+        self.assertFalse(self.api("GET", API).json()["can_checkout"])
+
+    def test_long_outage_and_large_callback(self):
+        self.assertEqual(self.client.post(HOOK, data={"large":"x"*65536}).status_code, 413)
+        form = self.start()
+        self.db.query(PayUOrder).filter_by(txnid=form["txnid"]).update({"created_at":now_utc()-timedelta(days=2)})
+        self.db.commit()
+        self.lookup.side_effect = httpx.ReadTimeout("unavailable")
+        self.assertEqual(payu.reconcile(form["txnid"]), "review")
+        self.assertFalse(self.api("GET", API).json()["can_checkout"])
