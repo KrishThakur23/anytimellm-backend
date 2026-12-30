@@ -10,7 +10,7 @@ The backend review starts at 9cdbe16 and the frontend review starts at 14724f3. 
 4. Follow PAYU.md for staged checkout verification. Keep live payments disabled until the rollout checks pass.
 5. Deploy the backend first and deploy the matching frontend immediately afterward. The old chat stream client will fall back to polling. The backend creates revoked_tokens on startup. Keep one API worker. Scheduler ownership, in-memory notifications and per-process rate limits need coordination before horizontal scaling.
 6. Check Meta signup, inbound replies, takeover and manual resume. Verify proxy streaming and forwarded address settings.
-7. Run staging checks on production-like data. Check long chats, uploads, calendar sync, lead alerts and order creation with test integrations. Confirm that analytics displays only confirmed order amounts from recorded item prices, in INR. The playground calls the real agent and can create orders. Use a dedicated test workspace.
+7. Run staging checks on production-like data. Check long chats, uploads, calendar sync, lead alerts and order creation with test integrations. Confirm that analytics displays only confirmed order amounts from recorded item prices, in INR. The playground calls the real agent but cannot confirm transactional actions. Use a dedicated test workspace.
 8. Compare request latency, 429/5xx responses, database pool wait, memory and queue depth before increasing traffic. Roll back the release pair together if necessary. Keep restrictions on older authentication and billing routes during rollback.
 
 ## Client changes
@@ -67,3 +67,5 @@ Install the updated backend requirements before starting the service. Request se
 Each API process admits up to DB_POOL_SIZE concurrent requests that use the shared session dependency. With at least two slots, non-read requests can use all but one. DB_MAX_OVERFLOW provides additional capacity for background work, which also competes for the same SQLAlchemy pool. Account for all processes when budgeting database connections. A full admission queue times out after DB_POOL_TIMEOUT seconds and returns HTTP 503 with Retry-After. Check the outcome of a write before retrying.
 
 From backend/ with TEST_DATABASE_URL pointing at an empty disposable PostgreSQL database, run `CONCURRENCY=64 READS=192 python -m tests.load_dashboard`. This creates one synthetic workspace and reads eight authenticated endpoints. It checks status codes and outstanding pool checkouts. It excludes external services and production network latency.
+
+See [Production monitoring](MONITORING.md) for critical SMTP alerts and timer verification.

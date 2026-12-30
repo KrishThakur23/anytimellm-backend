@@ -237,6 +237,9 @@ async def security_and_logging_middleware(request: Request, call_next):
             content={"detail": "An internal server error occurred. Please try again later."}
         )
     
+    if response.status_code >= 500:
+        logger.warning("ANYTIMELLM_HTTP_5XX")
+
     # Apply Security Headers
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"

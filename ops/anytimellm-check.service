@@ -1,10 +1,14 @@
 [Unit]
-Description=Check AnytimeLLM API, database, Meta configuration and disk
+Description=Monitor AnytimeLLM health and send critical incident alerts
 After=network-online.target
 
 [Service]
 User=ubuntu
 Type=oneshot
-ExecStart=/bin/bash /home/ubuntu/anytimellm-backend/ops/check
-TimeoutStartSec=30
+StateDirectory=anytimellm-monitor
+StateDirectoryMode=0700
+UMask=0077
+EnvironmentFile=-/etc/anytimellm-monitor.env
+ExecStart=/usr/bin/python3 /home/ubuntu/anytimellm-backend/ops/monitor.py
+TimeoutStartSec=55
 NoNewPrivileges=yes
