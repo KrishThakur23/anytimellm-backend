@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from unittest.mock import patch
 
 from tests.support import WhatsAppTest, settings
-from app.models import Subscription, Message, Order
+from app.models import Subscription, Message, Order, Customer, Conversation
 from app.services.permissions import check_subscription_expiry
 from app.services.pubsub import ChatPubSub
 
@@ -33,6 +33,36 @@ class Reliability(WhatsAppTest):
         self.assertEqual(self.api("POST", "/api/auth/logout").status_code, 200)
         self.assertEqual(self.api("GET", path).status_code, 401)
         self.assertEqual(self.api("GET", "/api/auth/me").status_code, 401)
+
+    def test_chat_list_checks_auth_membership_and_revocation(self):
+        path = f"/api/businesses/{self.business_id}/chats"
+        _, other = self.make_business()
+        self.assertIn(self.client.get(path).status_code, (401, 403))
+        self.assertEqual(self.client.get(path, headers=other).status_code, 403)
+        self.assertEqual(self.api("POST", "/api/auth/logout").status_code, 200)
+        self.assertEqual(self.api("GET", path).status_code, 401)
+
+    def test_chat_list_limits_each_history_and_preserves_empty_chats(self):
+        path = f"/api/businesses/{self.business_id}/chats"
+        self.assertEqual(self.api("GET", path).json()["total"], 0)
+        now = datetime.utcnow()
+        for size in (0, 30, 45):
+            customer = Customer(business_id=self.business_id, phone_number=str(size))
+            chat = Conversation(business_id=self.business_id, customer=customer, channel="whatsapp")
+            chat.messages = [
+                Message(sender="customer", content=f"{size}-{i}", created_at=now + timedelta(seconds=i))
+                for i in range(size)
+            ]
+            self.db.add(chat)
+        self.db.commit()
+        result = self.api("GET", path).json()
+        self.assertEqual(result["total"], 3)
+        self.assertEqual(len(result["items"]), 3)
+        for item in result["items"]:
+            size = int(item["customer_phone"])
+            self.assertEqual(item["has_older"], size > 30)
+            self.assertEqual([m["content"] for m in item["messages"]],
+                             [f"{size}-{i}" for i in range(max(0, size-30), size)])
 
     def test_chat_history_pages_are_disjoint_and_scoped(self):
         self.event("First", ago=7200)

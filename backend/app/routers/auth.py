@@ -3,18 +3,19 @@ import asyncio
 import time
 from fastapi import APIRouter, Depends, HTTPException, status, Request, Query
 from fastapi.responses import StreamingResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session, joinedload, selectinload
 from uuid import UUID
 from typing import List
 
-from sqlalchemy import func, select, tuple_
+from sqlalchemy import func, select, true, tuple_
 from app.database import get_db
 from app.models import Booking, Business, CalendarSettings, Catalog, Order, Conversation, Message, Document
 from app.schemas import BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
 from app.services import calendar
 from app.services.leads import record_human_reply
 from app.services.conversations import find_whatsapp_conversation, resume_ai, add_agent_message, notify_order_customer, open_whatsapp_conversation, pause_ai
-from app.services.security import get_current_user, session_user
+from app.services.security import get_current_user, session_user, security_scheme
 from fastapi.concurrency import run_in_threadpool
 from app.services.pubsub import chat_pubsub
 from app.services.whatsapp import WhatsAppError, send_whatsapp_message, whatsapp_contact
@@ -400,12 +401,23 @@ def recent_messages(db, conversation_ids):
     """Limit each thread before combining results. Never fetch the entire transcript."""
     if not conversation_ids:
         return {}
-    rank = func.row_number().over(
-        partition_by=Message.conversation_id, order_by=(Message.created_at.desc(), Message.id.desc())
-    ).label("position")
-    rows = select(Message.id, Message.conversation_id, Message.sender, Message.content,
-                  Message.created_at, rank).where(Message.conversation_id.in_(conversation_ids)).subquery()
-    query = select(rows).where(rows.c.position <= CHAT_BATCH + 1).order_by(rows.c.position.desc())
+    columns = (Message.id, Message.conversation_id, Message.sender, Message.content, Message.created_at)
+    newest = (Message.created_at.desc(), Message.id.desc())
+    if db.get_bind().dialect.name == "postgresql":
+        # One bounded index scan per chat, including one extra row for has_older.
+        recent = (
+            select(*columns).where(Message.conversation_id == Conversation.id)
+            .order_by(*newest).limit(CHAT_BATCH + 1).correlate(Conversation).lateral()
+        )
+        query = (
+            select(recent).select_from(Conversation).join(recent, true())
+            .where(Conversation.id.in_(conversation_ids))
+            .order_by(recent.c.created_at, recent.c.id)
+        )
+    else:
+        rank = func.row_number().over(partition_by=Message.conversation_id, order_by=newest).label("position")
+        rows = select(*columns, rank).where(Message.conversation_id.in_(conversation_ids)).subquery()
+        query = select(rows).where(rows.c.position <= CHAT_BATCH + 1).order_by(rows.c.position.desc())
     result = {cid: [] for cid in conversation_ids}
     for row in db.execute(query):
         result[row.conversation_id].append(MessageOut.model_validate(row))
@@ -433,25 +445,31 @@ def chat_history(business_id: UUID, conversation_id: UUID, before: UUID,
 
 @router.get("/{business_id}/chats", response_model=PaginatedConversation)
 def get_business_chats(
+    request: Request,
     business_id: UUID,
     page: int = Query(1, ge=1),
     limit: int = Query(10, ge=1, le=100),
-    current_user = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    credentials: HTTPAuthorizationCredentials = Depends(security_scheme),
+    db: Session = Depends(get_db),
 ):
-    """Fetch all conversations representing active WhatsApp customer channels for this business."""
+    # Keep authentication, reads and connection release in one worker. Otherwise
+    # workers waiting for a checkout can starve authenticated requests holding one.
+    with db:
+        current_user = get_current_user(request, credentials, db)
+        return _chat_page(db, current_user, business_id, page, limit)
+
+
+def _chat_page(db, current_user, business_id, page, limit):
     if current_user.business_id != business_id:
         raise HTTPException(status_code=403, detail="Not authorized to access this business.")
-    # Verify business exists
-    biz = db.query(Business).filter(Business.id == business_id).first()
-    if not biz:
+    total = db.scalar(
+        select(func.count(Conversation.id)).select_from(Business)
+        .outerjoin(Conversation, (Conversation.business_id == Business.id) & (Conversation.channel == "whatsapp"))
+        .where(Business.id == business_id).group_by(Business.id)
+    )
+    if total is None:
         raise HTTPException(status_code=404, detail="Business not found.")
-        
-    total = db.query(Conversation).filter(
-        Conversation.business_id == business_id,
-        Conversation.channel == "whatsapp"
-    ).count()
-    
+
     conversations = (
         db.query(Conversation)
         .filter(Conversation.business_id == business_id, Conversation.channel == "whatsapp")

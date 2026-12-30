@@ -1,5 +1,7 @@
 """Run python -m tests.load_chats with an empty disposable test DB. No external HTTP."""
 import os
+from math import ceil
+from statistics import median
 from concurrent.futures import ThreadPoolExecutor
 from time import perf_counter
 from uuid import uuid4
@@ -33,10 +35,18 @@ def run():
             assert len(items) == 10 and all(len(c["messages"]) == min(messages, 30) for c in items)
             return (perf_counter()-start)*1000
 
-        start = perf_counter()
-        with ThreadPoolExecutor(max_workers=12) as pool:
-            times = sorted(pool.map(fetch, range(120)))
-        print(f"Load {messages} messages/chat, 120 reads, 12 concurrent, {120/(perf_counter()-start):.1f} req/s, p50 {times[59]:.1f} ms, p95 {times[113]:.1f} ms")
+        reads = int(os.environ.get("READS", "120"))
+        for workers in map(int, os.environ.get("CONCURRENCY", "1,12,32").split(",")):
+            if not 1 <= workers <= reads:
+                raise ValueError("Concurrency must be between 1 and READS")
+            fetch(0)  # warm the app and database before measuring
+            start = perf_counter()
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                times = sorted(pool.map(fetch, range(reads)))
+            elapsed = perf_counter() - start
+            print(f"Load {messages} messages/chat, {reads} reads, {workers} concurrent, "
+                  f"{reads/elapsed:.1f} req/s, p50 {median(times):.1f} ms, "
+                  f"p95 {times[ceil(.95*reads)-1]:.1f} ms, max {times[-1]:.1f} ms", flush=True)
 
 
 if __name__ == "__main__":

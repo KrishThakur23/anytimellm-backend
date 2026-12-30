@@ -22,7 +22,14 @@ The backend review starts at 9cdbe16 and the frontend review starts at 14724f3. 
 
 ## Local verification
 
-Use a disposable database only. From backend/ run python -m unittest discover -s tests -t . for isolated SQLite. Set TEST_DATABASE_URL to a disposable PostgreSQL connection for PostgreSQL tests. Run python -m tests.load_chats on that disposable database. MESSAGES_PER_CHAT=200 exercises longer histories. The test creates data. It uses the in-process ASGI test client and excludes EC2, TLS, proxies and external model latency. Run npm run build from the separate frontend checkout's frontend/ directory.
+For a large production inbox, build the index before deploying. Run this outside a transaction to keep writes available during the build. Check that the index is valid before starting the new release. Startup otherwise creates it with a regular index build.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_messages_recent
+ON public.messages (conversation_id, created_at DESC, id DESC);
+```
+
+Use a disposable database only for the following tests. From backend/ run python -m unittest discover -s tests -t . for isolated SQLite. Set TEST_DATABASE_URL to a disposable PostgreSQL connection for PostgreSQL tests. Run python -m tests.load_chats on that disposable database. Use MESSAGES_PER_CHAT=2000 READS=120 CONCURRENCY=1,12,32,64 python -m tests.load_chats to exercise 50 chats with 100,000 total messages. Each level runs READS requests against one authenticated workspace. A failed response stops the run. The test creates data. It uses the in-process ASGI test client and excludes EC2, TLS, proxies and external model latency. Run npm run build from the separate frontend checkout's frontend/ directory.
 
 The public site review used ordinary GET requests to linked public pages. No authenticated production actions, production load tests or live payment tests were performed.
 

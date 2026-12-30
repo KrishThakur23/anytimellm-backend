@@ -106,6 +106,9 @@ async def lifespan(app: FastAPI):
             ensure_index("conversations", "business_id")
             ensure_index("conversations", "customer_id")
             ensure_index("messages", "conversation_id")
+            if not any(i["name"] == "ix_messages_recent" for i in inspector.get_indexes("messages")):
+                conn.execute(text("CREATE INDEX IF NOT EXISTS ix_messages_recent "
+                                  "ON messages (conversation_id, created_at DESC, id DESC)"))
             ensure_index("orders", "business_id")
             ensure_index("orders", "customer_id")
             
