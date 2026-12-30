@@ -186,6 +186,18 @@ class PayUTests(WhatsAppTest):
         self.assertEqual(results, ["paid"]*4)
         self.assertEqual(self.db.query(SubscriptionHistory).filter_by(business_id=self.business_id).count(), 1)
 
+    def test_expired_trial_only_unlocks_after_capture(self):
+        self.db.add(Subscription(business_id=self.business_id, status="trialing",
+                    subscription_end_date=now_utc()-timedelta(seconds=1)))
+        self.db.commit()
+        self.assertEqual(self.api("GET", "/api/auth/business").status_code, 402)
+        self.assertTrue(self.api("GET", API).json()["workspace_locked"])
+        form = self.start()
+        self.assertEqual(self.api("GET", "/api/auth/business").status_code, 402)
+        self.assertEqual(self.client.post(HOOK, data=form).json()["status"], "paid")
+        self.assertEqual(self.api("GET", "/api/auth/business").status_code, 200)
+        self.assertFalse(self.api("GET", API).json()["workspace_locked"])
+
     def test_live_public_subscription_and_no_check_bypass(self):
         self.enterContext(patch.multiple(settings, APP_ENV="production", PAYU_ENV="live",
                                          PAYU_LIVE_PUBLIC=True))

@@ -531,7 +531,8 @@ async def chat_stream(
     def revoked():
         from app.database import SessionLocal
         with SessionLocal() as session:
-            return session_user(session, payload) is None
+            from app.services.permissions import trial_locked
+            return session_user(session, payload) is None or trial_locked(session, business_id)
 
     async def event_generator():
         from app.services.pubsub import chat_pubsub

@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models import CycleCustomer, Document, MetaConnection, PlanEntitlement, Subscription, WhatsAppTrial
 
-TRIAL = timedelta(days=7)
+TRIAL = timedelta(days=15)
 GRACE = timedelta(hours=24)
 
 
@@ -20,6 +20,24 @@ def utc(value):
 
 def now_utc():
     return datetime.now(timezone.utc)
+
+
+def start_signup_trial(db, business_id):
+    now = now_utc()
+    db.add(Subscription(business_id=business_id, plan_type="STARTER", status="trialing",
+                        subscription_start_date=now, subscription_end_date=now + TRIAL,
+                        subscription_status_reason="signup_trial"))
+
+
+def trial_locked(db, business_id):
+    # Read the actual deadline even if the periodic expiry sweep has not run.
+    row = db.query(Subscription.status, Subscription.subscription_status_reason,
+                   Subscription.subscription_end_date).filter_by(business_id=business_id).first()
+    if not row:
+        return False
+    status, reason, end = row
+    return ((status == "expired" and reason == "expired_trial") or
+            (status == "trialing" and (not end or utc(end) <= now_utc())))
 
 
 def verified_number(db, business_id):
@@ -58,6 +76,16 @@ def check_subscription_expiry(db: Session, business_id: UUID) -> Subscription:
     elif legacy:
         sub.status = "pending_payment"
         sub.subscription_status_reason = "missing_term"
+
+    if (sub.status == "trialing" and sub.subscription_status_reason in ("signup_trial", "trial_used")
+            and sub.subscription_end_date and now < utc(sub.subscription_end_date)):
+        digest = verified_number(db, business_id)
+        if digest:
+            db.execute(insert(WhatsAppTrial).values(
+                business_id=business_id, number_digest=digest, started_at=sub.subscription_start_date
+            ).on_conflict_do_nothing())
+            claimed = db.query(WhatsAppTrial).filter_by(number_digest=digest, business_id=business_id).first()
+            sub.subscription_status_reason = "verified_number" if claimed else "trial_used"
 
     if sub.status == "past_due":
         # Freeze the first failure time. Subsequent account edits must not extend grace.

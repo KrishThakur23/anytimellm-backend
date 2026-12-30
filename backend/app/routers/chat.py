@@ -15,7 +15,7 @@ from app.models import Business, Customer, Conversation, Message
 from app.schemas import ChatAttachment, ChatMessageIn, ChatMessageOut
 from app.services.agent import agent_graph
 from app.services.documents import MARKER, MIME_TYPES, sent_documents, shared_document
-from app.services.permissions import admit_customer
+from app.services.permissions import admit_customer, trial_locked
 from app.services.analytics import log_conversion_event
 from datetime import datetime, timedelta, timezone
 
@@ -36,6 +36,9 @@ def chat_with_agent(
     biz = db.query(Business).filter(Business.id == business_id).first()
     if not biz:
         raise HTTPException(status_code=404, detail="Business not found.")
+
+    if trial_locked(db, business_id):
+        raise HTTPException(402, "This assistant is unavailable.")
 
     # A self-reported phone number is not proof of ownership. Only a signed web
     # session issued for this workspace can resume a web customer.

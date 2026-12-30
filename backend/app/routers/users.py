@@ -7,6 +7,7 @@ import jwt
 from app.config import settings
 from app.database import request_db
 from app.rate_limits import limiter
+from app.services.permissions import start_signup_trial
 from app.models import Business, User, RevokedToken
 from app.schemas import UserRegister, UserLogin, TokenOut, UserOut, BusinessOut, GoogleAuthPayload, GoogleAuthResponse
 from app.services.security import hash_password, verify_password, issue_session, session_access, is_token_revoked, get_current_user
@@ -40,6 +41,7 @@ def register_user(request: Request, payload: UserRegister, response: Response, d
         )
         db.add(new_biz)
         db.flush()
+        start_signup_trial(db, new_biz.id)
 
         # Create Admin User linked to Business
         new_user = User(
@@ -270,6 +272,7 @@ def google_auth(request: Request, payload: GoogleAuthPayload, response: Response
         )
         db.add(new_biz)
         db.flush()
+        start_signup_trial(db, new_biz.id)
         
         new_user = User(
             business_id=new_biz.id,

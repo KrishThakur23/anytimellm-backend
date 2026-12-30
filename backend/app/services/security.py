@@ -100,6 +100,14 @@ def get_current_user(
         raise credentials_exception from None
     if user is None:
         raise credentials_exception
+    # Match the registered route, including when called directly by chat pagination.
+    route = getattr(request.scope.get("route"), "path", "")
+    if route not in ("/api/auth/me", "/api/billing/subscription/{business_id}",
+                     "/api/billing/payu", "/api/billing/payu/checkout") and not (
+            route == "/api/integrations/whatsapp" and request.method == "DELETE"):
+        from app.services.permissions import trial_locked
+        if trial_locked(db, user.business_id):
+            raise HTTPException(402, "Your trial has ended. Choose a plan to reopen your workspace.")
     request.state.access_claims = payload
     return user
 

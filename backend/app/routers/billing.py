@@ -30,8 +30,10 @@ class Checkout(BaseModel, extra="forbid"):
 def checkout_state(response: Response, txnid: str | None = None,
                    user=Depends(get_current_user), db: Session = request_db):
     response.headers["Cache-Control"] = "no-store"
+    from app.services.permissions import trial_locked
+    locked = trial_locked(db, user.business_id)
     if not settings.PAYU_ENABLED or not payu.allowed(user):
-        return {"enabled": False}
+        return {"enabled": False, "workspace_locked": locked}
     payu.validate_config()
     query = db.query(PayUOrder).filter_by(business_id=user.business_id, environment=settings.PAYU_ENV)
     if not payu.restricted():
@@ -48,7 +50,7 @@ def checkout_state(response: Response, txnid: str | None = None,
     else:
         sub = check_subscription_expiry(db, business_id)
         can_checkout = sub.status in payu.ELIGIBLE
-    result = {"enabled": True, "environment": settings.PAYU_ENV, "business_id": business_id,
+    result = {"enabled": True, "workspace_locked": locked, "environment": settings.PAYU_ENV, "business_id": business_id,
               "can_checkout": can_checkout and blocker is None,
               "active_until": sub.subscription_end_date if not payu.restricted() and sub.status == "active" else None, "check_only": payu.restricted(),
             "payment": {"txnid": order.txnid, "status": order.status,
@@ -123,6 +125,7 @@ def get_subscription_status(
         "subscription_start_date": utc(sub.subscription_start_date) if sub.subscription_start_date else None,
         "subscription_end_date": utc(sub.subscription_end_date) if sub.subscription_end_date else None,
         "grace_end": utc(sub.payment_failed_at) + GRACE if sub.status == "past_due" else None,
+        "workspace_locked": sub.status == "expired" and sub.subscription_status_reason == "expired_trial",
         "can_use_bot": allowed(db, sub),
         "customers_used": cycle_query(db, sub).count(),
         "customer_limit": customer_limit(db, sub),
