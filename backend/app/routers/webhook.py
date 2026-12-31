@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.models import Business, Conversation, Document, Message, MetaInbox
+from app.models import Business, Conversation, Document, Message, MetaInbox, PromotionConsent
 from app.services.agent import agent_graph
 from app.services.agent.graph import Takeover, ModelUnavailable
 from app.services.conversations import (
@@ -155,6 +155,17 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
     else:
         conversation, is_new = open_whatsapp_conversation(db, business_id, event.contact, event.contact_name)
     conversation_id, customer_id = conversation.id, conversation.customer_id
+
+    command = event.text.strip().casefold().rstrip("!.")
+    if event.typed and command in {"join offers", "stop", "unsubscribe", "stop offers", "opt out"}:
+        if not saved:
+            db.add(PromotionConsent(
+                business_id=business_id, phone=event.contact, allowed=command == "join offers",
+                source="WhatsApp · " + command.upper(),
+                recorded_at=datetime.fromtimestamp(event.sent_at, timezone.utc),
+            ))
+            save_event(db, conversation, event, sender="customer")
+        return
 
     if is_new and event.owner_wrote_at:
         # The owner started this chat from their phone, so the customer is answering a person.

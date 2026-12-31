@@ -12,7 +12,7 @@ from slowapi.middleware import SlowAPIMiddleware
 
 from app.config import settings
 from app.database import engine, Base
-from app.routers import meta, auth, ingest, chat, users, integrations, onboarding, billing, calendar, leads
+from app.routers import meta, auth, ingest, chat, users, integrations, onboarding, billing, calendar, leads, customers
 
 # Setup logger
 logging.basicConfig(
@@ -52,7 +52,7 @@ async def lifespan(app: FastAPI):
             Base.metadata.create_all(bind=conn)
             if engine.dialect.name == "postgresql":
                 # Supabase exposes public tables through its Data API. Only the owner needs access.
-                for table in ("meta_connections", "meta_inbox", "whatsapp_trials", "cycle_customers", "payu_orders"):
+                for table in ("meta_connections", "meta_inbox", "whatsapp_trials", "cycle_customers", "payu_orders", "promotion_consents", "campaigns"):
                     conn.exec_driver_sql(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
         logger.info("Database tables initialized successfully.")
         
@@ -257,6 +257,7 @@ app.include_router(onboarding.router)
 app.include_router(billing.router)
 app.include_router(calendar.router)
 app.include_router(leads.router)
+app.include_router(customers.router)
 
 limiter.exempt(meta.incoming)
 

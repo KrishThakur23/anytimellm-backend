@@ -405,3 +405,26 @@ class MetaInbox(Base):
     created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
     available_at: Mapped[datetime] = mapped_column(default=datetime.utcnow, index=True)
     attempts: Mapped[int] = mapped_column(default=0)
+
+
+class PromotionConsent(Base):
+    __tablename__ = "promotion_consents"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    phone: Mapped[str] = mapped_column(String(16), index=True)
+    allowed: Mapped[bool]
+    source: Mapped[str] = mapped_column(String(255))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Campaign(Base):
+    __tablename__ = "campaigns"
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(100))
+    message: Mapped[str] = mapped_column(Text)
+    segment: Mapped[str] = mapped_column(String(32))
+    interest: Mapped[str] = mapped_column(String(100))
+    automatic: Mapped[bool]
+    enabled: Mapped[bool]
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
