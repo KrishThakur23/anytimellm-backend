@@ -49,3 +49,19 @@ class Handoff(WhatsAppTest):
         self.assertEqual(llm.invoke([]).content, "Available")
         for client in clients:
             client.invoke.assert_called_once()
+
+    def test_lazy_client_reuse_keeps_tool_bindings_separate(self):
+        from app.services.agent.graph import _model_client
+        _model_client.cache_clear()
+        self.addCleanup(_model_client.cache_clear)
+        with patch.multiple(settings, GEMINI_API_KEY="demo", OPENAI_API_KEY=""), \
+                patch("app.services.agent.graph.ChatGoogleGenerativeAI") as create:
+            bound = create.return_value.bind_tools
+            bound.return_value.invoke.return_value = AIMessage(content="Hello")
+            FallbackLLM(["first"]).invoke([])
+            FallbackLLM(["second"]).invoke([])
+            self.assertEqual(create.call_count, 1)
+            self.assertEqual([call.args[0] for call in bound.call_args_list], [["first"], ["second"]])
+            bound.return_value.invoke.side_effect = [TimeoutError(), AIMessage(content="OK")]
+            self.assertEqual(FallbackLLM([]).invoke([]).content, "OK")
+            self.assertEqual(create.call_count, 2)

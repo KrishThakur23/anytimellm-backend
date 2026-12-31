@@ -1,5 +1,6 @@
 """Receives WhatsApp messages from Meta and answers them with the AI agent."""
 import logging
+from time import monotonic
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional, Tuple
 from uuid import UUID
@@ -217,9 +218,11 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
     checkpoint(db, event, "working")
     db.commit()
     try:
+        started = monotonic()
         reply, documents = await run_in_threadpool(
             ask_agent, messages + [HumanMessage(content=event.text)], business_id, customer_id, conversation_id
         )
+        logger.info("WhatsApp agent completed in %.0f ms", (monotonic() - started) * 1000)
         document_failed = False
         for document in documents:
             db.refresh(conversation)
@@ -246,7 +249,9 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
         checkpoint(db, event, "working")
         db.commit()
         try:
+            sending = monotonic()
             sent = await send_whatsapp_message(business_id, event.contact, reply)
+            logger.info("WhatsApp send accepted in %.0f ms", (monotonic() - sending) * 1000)
             checkpoint(db, event, "done")
             add_agent_message(db, conversation, reply, sent["id"])
         except WhatsAppError as e:

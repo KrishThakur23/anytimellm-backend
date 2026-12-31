@@ -1,4 +1,5 @@
 import logging
+from functools import lru_cache
 import re
 import json
 from uuid import UUID
@@ -46,56 +47,36 @@ def cancel_order_tool(order_id: str) -> str:
 tools_list = [query_vector_store_tool, query_catalog_sql_tool, place_order_tool, get_customer_orders_tool, cancel_order_tool]
 
 
+@lru_cache(maxsize=6)
+def _model_client(model_id, api_key):
+    # Only the synchronous transport and model settings are shared. Bind tools
+    # per request, since permissions and capabilities vary by business.
+    if model_id == "gpt-4o-mini":
+        from langchain_openai import ChatOpenAI
+        return ChatOpenAI(model=model_id, api_key=api_key, timeout=15,
+                          max_retries=0, temperature=0.2)
+    return ChatGoogleGenerativeAI(model=model_id, google_api_key=api_key,
+                                  timeout=15, max_retries=1, temperature=0.2)
+
+
 class FallbackLLM:
     def __init__(self, tools):
         self.tools = tools
         self.models_config = []
-        
-        # 1. Gemini 2.5 Flash
         if settings.GEMINI_API_KEY:
-            self.models_config.append({
-                "name": "Gemini 2.5 Flash",
-                "model_id": "gemini-2.5-flash",
-                "client": ChatGoogleGenerativeAI(
-                    model="gemini-2.5-flash",
-                    google_api_key=settings.GEMINI_API_KEY, timeout=15, max_retries=1,
-                    temperature=0.2
-                ).bind_tools(tools)
-            })
-            
-        # 2. Gemini 3.1 Flash Lite
-        if settings.GEMINI_API_KEY:
-            self.models_config.append({
-                "name": "Gemini 3.1 Flash Lite",
-                "model_id": "gemini-3.1-flash-lite",
-                "client": ChatGoogleGenerativeAI(
-                    model="gemini-3.1-flash-lite",
-                    google_api_key=settings.GEMINI_API_KEY, timeout=15, max_retries=1,
-                    temperature=0.2
-                ).bind_tools(tools)
-            })
-            
-        # 3. GPT-4o-mini
+            for model_id in ("gemini-2.5-flash", "gemini-3.1-flash-lite"):
+                self.models_config.append(dict(model_id=model_id, provider="GEMINI_API_KEY"))
         if settings.OPENAI_API_KEY:
-            try:
-                from langchain_openai import ChatOpenAI
-                self.models_config.append({
-                    "name": "GPT-4o-mini",
-                    "model_id": "gpt-4o-mini",
-                    "client": ChatOpenAI(
-                        model="gpt-4o-mini",
-                        api_key=settings.OPENAI_API_KEY, timeout=15, max_retries=0,
-                        temperature=0.2
-                    ).bind_tools(tools)
-                })
-            except Exception as e:
-                logger.error(f"Failed to load langchain-openai client: {e}")
-            
+            self.models_config.append(dict(model_id="gpt-4o-mini", provider="OPENAI_API_KEY"))
+
     def invoke(self, messages, **kwargs):
         # Only retry inference. Never replay a graph that may have changed an order.
         for model in self.models_config:
             try:
-                response = model["client"].invoke(messages, **kwargs)
+                client = model.get("client")
+                if client is None:
+                    client = _model_client(model["model_id"], getattr(settings, model["provider"])).bind_tools(self.tools)
+                response = client.invoke(messages, **kwargs)
                 content = response.content
                 if isinstance(content, list):
                     content = "".join(

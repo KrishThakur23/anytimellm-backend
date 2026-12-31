@@ -1,5 +1,9 @@
 """Cloud API transport. Never put access tokens or signup codes in request URLs."""
 import asyncio
+import ssl
+from functools import lru_cache
+
+import certifi
 import logging
 from sqlalchemy.exc import SQLAlchemyError
 import re
@@ -77,10 +81,16 @@ class GraphError(HTTPException):
         super().__init__(502, f"Meta request failed ({self.code}). {hint}")
 
 
+@lru_cache(maxsize=1)
+def _graph_tls():
+    # Inbox workers run distinct event loops. Share only immutable TLS settings.
+    return ssl.create_default_context(cafile=certifi.where())
+
+
 async def graph(method, path, token=None, **kwargs):
     headers = {"Authorization": "Bearer " + token} if token else {}
     try:
-        async with httpx.AsyncClient(timeout=25, trust_env=False) as client:
+        async with httpx.AsyncClient(timeout=25, trust_env=False, verify=_graph_tls()) as client:
             r = await client.request(method, f"https://graph.facebook.com/{settings.META_GRAPH_VERSION}/{path}",
                                      headers=headers, **kwargs)
             data = r.json()
