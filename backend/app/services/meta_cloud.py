@@ -25,7 +25,31 @@ def cipher():
         raise HTTPException(503, "Meta token encryption is unavailable.") from None
 
 
+STAGING_CALLBACK = "https://anytimellm-staging.vercel.app/api/webhooks/meta"
+
+
+def staging():
+    return settings.APP_ENV.strip().lower() == "staging"
+
+
+def permitted(business_id, waba, phone_id):
+    if not staging():
+        return True
+    return (ready() and str(business_id) == settings.META_STAGING_BUSINESS_ID
+            and waba == settings.META_STAGING_WABA_ID and phone_id == settings.META_STAGING_PHONE_ID)
+
+
 def ready():
+    if staging():
+        if not all(re.fullmatch(r"[1-9][0-9]{0,31}", value) for value in
+                   (settings.META_STAGING_WABA_ID, settings.META_STAGING_PHONE_ID)):
+            return False
+        try:
+            UUID(settings.META_STAGING_BUSINESS_ID)
+        except ValueError:
+            return False
+    elif any((settings.META_STAGING_WABA_ID, settings.META_STAGING_PHONE_ID, settings.META_STAGING_BUSINESS_ID)):
+        return False
     if not settings.META_COEXISTENCE_ENABLED:
         return False
     try:
@@ -80,6 +104,9 @@ async def identify(code, account, phone_id):
     params = {"fields": "id,display_phone_number,verified_name,is_on_biz_app,platform_type", "limit": 100}
     for _ in range(10):
         result = await graph("GET", f"{account}/phone_numbers", token, params=params)
+        # A callback override affects the entire WABA, including other numbers.
+        if staging() and (len(result.get("data", [])) != 1 or result.get("paging", {}).get("next")):
+            raise HTTPException(409, "Use a dedicated test account with exactly one number.")
         for item in result.get("data", []):
             if item.get("id") != phone_id:
                 continue
@@ -94,6 +121,43 @@ async def identify(code, account, phone_id):
             break
         params["after"] = paging["cursors"]["after"]
     raise HTTPException(403, "Meta did not confirm this phone number for the selected account.")
+
+
+async def subscribe(business_id, waba, phone_id, token):
+    path = f"{waba}/subscribed_apps"
+    if not staging():
+        result = await graph("POST", path, token)
+        if result.get("success") is not True:
+            raise GraphError(None)
+        return
+    if not permitted(business_id, waba, phone_id):
+        raise HTTPException(403, "This account is outside the staging workspace.")
+
+    async def current():
+        response = await graph("GET", path, token)
+        rows = response.get("data")
+        if not isinstance(rows, list) or response.get("paging", {}).get("next"):
+            raise GraphError(None)
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("whatsapp_business_api_data"), dict):
+                raise GraphError(None)
+            app_id = row["whatsapp_business_api_data"].get("id")
+            if not app_id:
+                raise GraphError(None)
+            if str(app_id) == settings.META_APP_ID:
+                if row.get("override_callback_uri") != STAGING_CALLBACK:
+                    raise HTTPException(409, "This app already routes that account elsewhere. Use a separate test account.")
+                return True
+        return False
+
+    if await current():
+        return
+    result = await graph("POST", path, token, json={
+        "override_callback_uri": STAGING_CALLBACK,
+        "verify_token": settings.META_WEBHOOK_VERIFY_TOKEN,
+    })
+    if result.get("success") is not True or not await current():
+        raise HTTPException(502, "Meta did not confirm the staging callback. Check the test account subscription.")
 
 
 def connection(business_id: UUID):
@@ -116,7 +180,7 @@ async def save_diagnostic(generation, code):
 
 
 async def send(link, to, text=None, document=None):
-    if not ready() or not link.active:
+    if not ready() or not link.active or not permitted(link.business_id, link.waba, link.phone_id):
         raise GraphError(None)
     if not re.fullmatch(r"[1-9][0-9]{6,14}", to):
         raise GraphError(100)
@@ -150,7 +214,7 @@ async def send(link, to, text=None, document=None):
 
 def status(link):
     code = link.error_code
-    active = link.active and ready() and code not in ("190", "131031")
+    active = link.active and ready() and permitted(link.business_id, link.waba, link.phone_id) and code not in ("190", "131031")
     return {"provider": "meta", "phone": link.phone, "name": link.name,
             "status": "linked" if active else "stopped",
             "diagnostic": GraphError(code).detail if code else None}

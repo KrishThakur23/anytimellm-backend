@@ -70,9 +70,12 @@ def owner(user):
 
 @router.get("/meta/config")
 def meta_config(current_user: User = Depends(get_current_user)):
+    if meta_cloud.staging() and (not meta_cloud.ready() or
+            str(current_user.business_id) != settings.META_STAGING_BUSINESS_ID):
+        return {"enabled": False, "staging": True}
     if not meta_cloud.ready() or current_user.role != "owner":
         return {"enabled": False}
-    return {"enabled": True, "appId": settings.META_APP_ID, "configId": settings.META_CONFIG_ID,
+    return {"enabled": True, "staging": meta_cloud.staging(), "appId": settings.META_APP_ID, "configId": settings.META_CONFIG_ID,
             "version": settings.META_GRAPH_VERSION, "signupVersion": settings.META_SIGNUP_VERSION}
 
 
@@ -84,6 +87,8 @@ async def finish_meta(request: Request, payload: MetaSignup, current_user: User 
     if not meta_cloud.ready():
         raise HTTPException(503, "Meta signup is disabled.")
     business_id = current_user.business_id
+    if not meta_cloud.permitted(business_id, payload.waba_id, payload.phone_number_id):
+        raise HTTPException(403, "Only the designated test workspace and WhatsApp number can connect on staging.")
     if db.get(MetaConnection, business_id):
         raise HTTPException(409, "Disconnect the previous Meta connection first.")
     db.rollback()
@@ -103,9 +108,7 @@ async def finish_meta(request: Request, payload: MetaSignup, current_user: User 
     generation = link.generation
     db.rollback()
     try:
-        result = await meta_cloud.graph("POST", f"{payload.waba_id}/subscribed_apps", token)
-        if result.get("success") is not True:
-            raise meta_cloud.GraphError(None)
+        await meta_cloud.subscribe(business_id, payload.waba_id, payload.phone_number_id, token)
         if not db.query(MetaConnection).filter_by(generation=generation).update({"active": True, "busy_until": None}):
             raise HTTPException(409, "Connection cancelled.")
         from app.services.permissions import check_subscription_expiry

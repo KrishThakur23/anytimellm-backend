@@ -33,6 +33,9 @@ class Settings(BaseSettings):
     META_CONFIG_ID: str = ""
     META_WEBHOOK_VERIFY_TOKEN: str = ""
     META_TOKEN_KEY: str = ""
+    META_STAGING_WABA_ID: str = ""
+    META_STAGING_PHONE_ID: str = ""
+    META_STAGING_BUSINESS_ID: str = ""
     META_GRAPH_VERSION: str = "v27.0"
     META_SIGNUP_VERSION: str = "v4"
     PAYU_ENABLED: bool = False

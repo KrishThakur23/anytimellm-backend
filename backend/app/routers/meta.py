@@ -120,7 +120,7 @@ def enqueue(db, data, refresh):
             link = db.query(MetaConnection).filter_by(
                 waba=entry.get("id"), phone_id=phone_id, active=True
             ).first()
-            if not link:
+            if not link or not meta_cloud.permitted(link.business_id, link.waba, link.phone_id):
                 continue
             for status in value.get("statuses") or []:
                 if isinstance(status, dict) and status.get("status") == "failed":
@@ -254,12 +254,12 @@ async def process_batch(outgoing):
                 refresh = None
                 if "failed_id" in payload:
                     link = db.query(MetaConnection).filter_by(generation=generation, active=True).first()
-                    if link and record_failure(db, link, payload["failed_id"]):
+                    if link and meta_cloud.permitted(link.business_id, link.waba, link.phone_id) and record_failure(db, link, payload["failed_id"]):
                         refresh = str(link.business_id)
                 else:
                     event = webhook.WhatsAppEvent.model_validate(payload)
                     link = db.get(MetaConnection, event.business_id)
-                    if link and link.active and link.generation == generation:
+                    if link and link.active and link.generation == generation and meta_cloud.permitted(link.business_id, link.waba, link.phone_id):
                         db.info["inbox_claim"] = (key, generation, attempt)
                         db.info["reply_stage"] = payload.get("_reply_stage")
                         tasks = BackgroundTasks()

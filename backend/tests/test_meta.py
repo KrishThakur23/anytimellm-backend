@@ -37,6 +37,52 @@ class Coexistence(WhatsAppTest):
                            platform_type="CLOUD_API", is_on_biz_app=True)
         self.graph.side_effect = [{"access_token": "private"}, {"data": [self.device]}, {"success": True}]
 
+    def use_staging(self):
+        self.enterContext(patch.multiple(settings, APP_ENV="staging",
+            META_STAGING_WABA_ID=self.phone, META_STAGING_PHONE_ID=self.device["id"],
+            META_STAGING_BUSINESS_ID=str(self.business_id)))
+
+    def test_staging_target_and_workspace_checked_before_exchange(self):
+        self.use_staging()
+        for field in ["waba_id", "phone_number_id"]:
+            bad = {**self.payload, field: "9999"}
+            self.assertEqual(self.api("POST", API+"/meta", json=bad).status_code, 403)
+        _, other = self.make_business()
+        self.assertEqual(self.client.post(API+"/meta", headers=other, json=self.payload).status_code, 403)
+        with patch.object(settings, "META_STAGING_PHONE_ID", ""):
+            self.assertEqual(self.connect().status_code, 503)
+        self.graph.assert_not_called()
+
+    def test_staging_override_verified(self):
+        self.use_staging()
+        url = "https://anytimellm-staging.vercel.app/api/webhooks/meta"
+        self.graph.side_effect = [{"access_token":"private"}, {"data":[self.device]}, {"data":[]},
+            {"success":True}, {"data":[{"whatsapp_business_api_data":{"id":"123"}, "override_callback_uri":url}]}]
+        self.assertEqual(self.connect().status_code, 200)
+        self.assertEqual(self.graph.call_args_list[3].kwargs["json"],
+                         {"override_callback_uri":url, "verify_token":"verify"})
+        with patch.object(settings, "META_STAGING_PHONE_ID", "999"):
+            self.assertEqual(self.notify().status_code, 200)
+            self.assertEqual(self.asked, [])
+            self.assertEqual(self.api("GET", API).json()["status"], "stopped")
+
+    def test_staging_does_not_replace_default_or_shared_account(self):
+        self.use_staging()
+        self.graph.side_effect = [{"access_token":"private"}, {"data":[self.device, self.device]}]
+        self.assertEqual(self.connect().status_code, 409)
+        self.graph.side_effect = [{"access_token":"private"}, {"data":[self.device]},
+            {"data":[{"whatsapp_business_api_data":{"id":"123"}}]}]
+        self.assertEqual(self.connect().status_code, 409)
+        self.assertEqual(self.graph.call_args.args[0], "GET")
+        self.assertIsNone(self.db.get(MetaConnection, self.business_id))
+
+    def test_staging_unconfirmed_override_does_not_activate(self):
+        self.use_staging()
+        self.graph.side_effect = [{"access_token":"private"}, {"data":[self.device]}, {"data":[]},
+                                  {"success":True}, {"data":[]}]
+        self.assertEqual(self.connect().status_code, 502)
+        self.assertIsNone(self.db.get(MetaConnection, self.business_id))
+
     def connect(self):
         return self.api("POST", API+"/meta", json=self.payload)
 

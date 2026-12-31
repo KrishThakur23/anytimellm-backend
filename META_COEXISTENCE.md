@@ -29,3 +29,9 @@ Open onboarding or WhatsApp settings as the workspace owner. Only unlinked works
 Send a new text from a separate phone. Verify one automated reply, then reply from the Business app in that chat and verify that automation pauses. Test a manual response from Live Chats and check the link after restarting the backend. The app supports text and document sends, incoming text and captions, and phone reply echoes for known chats. It does not import history or contacts or send approved templates outside the service window.
 
 Unlink removes the local credential, queued work and number reservation. It leaves the mobile registration and Meta-side app permissions intact. Review Meta permissions separately if retiring a connection. Disabling the feature stops Meta processing.
+
+## Shared app in staging
+
+Keep the app's default callback on production. Use a dedicated, single-number Coexistence WABA and an isolated staging owner. Verify both Meta IDs against production inventory before enabling. Never use a customer's account. Use APP_ENV=staging, META_STAGING_BUSINESS_ID (internal workspace UUID), META_STAGING_WABA_ID and META_STAGING_PHONE_ID. Use independent staging verification and encryption keys. Allow the staging origin in Meta's SDK settings. Disable access logging of verification query strings.
+
+The staging subscription requires a verified messages override to https://anytimellm-staging.vercel.app/api/webhooks/meta. Test inbound messages, delivery statuses and phone echoes separately. Do not assume overrides cover all event types. On disconnect or ambiguous Graph failure, inspect the test WABA subscription in Meta before reuse. Removing a local connection does not remove the remote override. A shared app secret affects both environments. Keep staging disabled unless the phone is trusted to hold that secret.
