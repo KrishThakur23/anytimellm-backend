@@ -366,3 +366,31 @@ class Coexistence(WhatsAppTest):
         with self.assertRaises(WhatsAppError):
             asyncio.run(send_whatsapp_message(self.business_id, CUSTOMER, "Hello"))
         self.graph.assert_not_called()
+
+
+class TestSender(WhatsAppTest):
+    def test_provisioning_is_staging_only(self):
+        from staging_number import provision
+        from fastapi import HTTPException
+        with patch.object(settings, "APP_ENV", "production"), self.assertRaises(HTTPException):
+            asyncio.run(provision("example"))
+
+    def test_cloud_test_sender(self):
+        from staging_number import provision
+        from app.services.meta_cloud import STAGING_CALLBACK
+        from fastapi import HTTPException
+        device = dict(id="456", display_phone_number="+1 555 123 4567", platform_type="CLOUD_API", is_on_biz_app=False)
+        with patch.multiple(settings, APP_ENV="staging", META_STAGING_BUSINESS_ID=str(self.business_id),
+                            META_STAGING_WABA_ID="123", META_STAGING_PHONE_ID="456", META_APP_ID="234",
+                            META_CONFIG_ID="123", META_APP_SECRET="test", META_WEBHOOK_VERIFY_TOKEN="verify",
+                            META_TOKEN_KEY=Fernet.generate_key().decode(), META_COEXISTENCE_ENABLED=True), \
+                patch("app.services.meta_cloud.graph") as graph:
+            graph.side_effect = [{"data":[dict(device, id="999")]}, {"data":[device]},
+                {"data":[]}, {"success":True}, {"data":[{"whatsapp_business_api_data":{"id":"234"},
+                                                        "override_callback_uri":STAGING_CALLBACK}]}]
+            with self.assertRaises(HTTPException):
+                asyncio.run(provision("example"))
+            asyncio.run(provision("example"))
+            link = self.db.get(MetaConnection, self.business_id)
+            self.assertTrue(link.active)
+            self.assertNotEqual(link.encrypted_token, "example")
