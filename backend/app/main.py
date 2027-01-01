@@ -143,7 +143,7 @@ async def lifespan(app: FastAPI):
         asyncio.run(send_alerts())
 
     scheduler = AsyncIOScheduler()
-    scheduler.add_job(order_alerts.dispatch, "interval", seconds=10, coalesce=True, max_instances=1)
+    scheduler.add_job(order_alerts.dispatch, "interval", seconds=10, coalesce=True, max_instances=1, misfire_grace_time=None)
     scheduler.add_job(sweep_expired_subscriptions, 'interval', hours=1)
     scheduler.add_job(generate_daily_usage_snapshots, 'cron', hour=0, minute=5)
     scheduler.add_job(sync_all, 'interval', minutes=15)
