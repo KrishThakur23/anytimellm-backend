@@ -45,14 +45,17 @@ def order_metrics(db, business_id, since):
     ).yield_per(200)
     totals = {}
     count = 0
-    revenue = Decimal(0)
+    revenue = {}
     for (details,) in orders:
         count += 1
         items = details.get("items") if isinstance(details, dict) else None
         if not isinstance(items, list):
             continue
         for item in items:
-            if not isinstance(item, dict) or item.get("currency", "₹") != "₹":
+            if not isinstance(item, dict):
+                continue
+            currency = item.get("currency") or "₹"
+            if currency not in ("₹", "$", "€", "£"):
                 continue
             name = str(item.get("name") or item.get("product") or item.get("item") or "Other")
             try:
@@ -63,12 +66,17 @@ def order_metrics(db, business_id, since):
             if not (price.is_finite() and quantity.is_finite() and 0 <= price <= 10**12 and 0 < quantity <= 10**9):
                 continue
             amount = price * quantity
-            revenue += amount
-            row = totals.setdefault(name, {"name": name, "quantity": 0, "revenue": Decimal(0)})
+            revenue[currency] = revenue.get(currency, Decimal(0)) + amount
+            row = totals.setdefault((currency, name), {"currency": currency, "name": name, "quantity": 0, "revenue": Decimal(0)})
             row["quantity"] += quantity
             row["revenue"] += amount
-    top = sorted(totals.values(), key=lambda row: row["revenue"], reverse=True)[:5]
-    return {"orderCount": count, "revenue": float(revenue), "topItems": top}
+    # Rank within each currency. Keep legacy INR fields for older clients.
+    top = []
+    for currency in sorted(revenue):
+        rows = (row for row in totals.values() if row["currency"] == currency)
+        top.extend(sorted(rows, key=lambda row: (-row["revenue"], row["name"]))[:5])
+    return {"orderCount": count, "revenue": float(revenue.get("₹", 0)),
+            "orderValues": {key: float(value) for key, value in revenue.items()}, "topItems": top}
 
 
 @router.get("/{business_id}/analytics")
@@ -125,7 +133,7 @@ def get_business_stats(
     ).scalar()
 
     today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    revenue_today = order_metrics(db, business_id, today_start)["revenue"]
+    today = order_metrics(db, business_id, today_start)
 
     orders_count = (
         db.query(func.count(Order.id))
@@ -154,7 +162,8 @@ def get_business_stats(
         "pending_orders": pending_orders,
         "failed_responses": failed_responses,
         "followups_due": followups_due,
-        "revenue_today": revenue_today,
+        "revenue_today": today["revenue"],
+        "order_values_today": today["orderValues"],
         "orders_count": orders_count,
         "chats_count": chats_count,
         "ai_resolution_rate": ai_resolution_rate

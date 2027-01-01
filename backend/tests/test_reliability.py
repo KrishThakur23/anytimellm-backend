@@ -107,6 +107,23 @@ class Reliability(WhatsAppTest):
         _, other = self.make_business()
         self.assertEqual(self.client.get(path + "/analytics", headers=other).status_code, 403)
 
+    def test_order_values_keep_currencies_separate(self):
+        self.event("Hello")
+        customer = self.chat().customer_id
+        for state, currency, price in [("confirmed", "$", 10), ("ready", "$", 2.5),
+                                       ("completed", "₹", 30), ("pending", "$", 100),
+                                       ("rejected", "£", 15), ("cancelled", "$", 99)]:
+            self.db.add(Order(business_id=self.business_id, customer_id=customer, status=state,
+                              details={"items":[{"name":"Tea","price":price,"currency":currency,"quantity":1}]}))
+        self.db.commit()
+        path = f"/api/businesses/{self.business_id}"
+        metrics = self.api("GET", path+"/analytics").json()
+        self.assertEqual(metrics["orderValues"], {"$":12.5,"₹":30})
+        self.assertEqual(metrics["revenue"], 30)
+        self.assertEqual(metrics["orderCount"], 3)
+        self.assertEqual({i["currency"]:i["quantity"] for i in metrics["topItems"]}, {"$":2,"₹":1})
+        self.assertEqual(self.api("GET", path+"/stats").json()["order_values_today"], metrics["orderValues"])
+
     def test_web_session_continuity_and_isolation(self):
         self.activate_plan(self.business_id)
         url = f"/api/chat/{self.business_id}"
