@@ -1,4 +1,6 @@
 """An AI tool can propose a transaction. Only a subsequent customer message can commit it."""
+from datetime import datetime, timezone
+from app.models import OrderAlert
 import json
 import re
 import secrets
@@ -101,10 +103,13 @@ def prepare(db, chat, name, args):
     """Stage changes in the caller's transaction. Return the terms and receipt."""
     biz = db.get(Business, chat.business_id)
     if name == "place_order_tool":
+        if (biz.business_type or "").strip().lower() in {"real estate", "property", "real_estate", "realestate"}:
+            raise CalendarError("Offer a viewing or a call with an advisor instead of placing a property order.")
         items = order_lines(db, biz, args["order_items_json"])
         order = Order(business_id=biz.id, customer_id=chat.customer_id, details={"items": items}, status="pending")
         db.add(order)
         db.flush()
+        db.add(OrderAlert(order_id=order.id, due=datetime.now(timezone.utc)))
         notice = "Request sent, not booked yet." if any("time_slot" in i for i in items) else "Order request sent."
         return "Order request\n"+describe(items), f"{notice} Await business confirmation. Order ID {order.id}"
     if name == "cancel_order_tool":

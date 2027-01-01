@@ -41,7 +41,7 @@ def get_business_details(
 def order_metrics(db, business_id, since):
     from decimal import Decimal, InvalidOperation
     orders = db.query(Order.details).filter(
-        Order.business_id == business_id, Order.status == "confirmed", Order.created_at >= since
+        Order.business_id == business_id, Order.status.in_(("confirmed", "preparing", "ready", "completed")), Order.created_at >= since
     ).yield_per(200)
     totals = {}
     count = 0
@@ -334,7 +334,6 @@ async def update_order_status(
     current_user = Depends(get_current_user),
     db: Session = request_db
 ):
-    """Update status of a specific order ('pending', 'confirmed', or 'cancelled') and notify the customer via WhatsApp."""
     if current_user.business_id != business_id:
         raise HTTPException(status_code=403, detail="Not authorized to access this business.")
     # Verify business exists
@@ -347,9 +346,22 @@ async def update_order_status(
         raise HTTPException(status_code=404, detail="Order not found for this business.")
         
     new_status = payload.get("status")
-    if not new_status or new_status not in ["pending", "confirmed", "cancelled"]:
-        raise HTTPException(status_code=400, detail="Invalid status. Must be pending, confirmed, or cancelled.")
-        
+    transitions = {
+        "pending": ("confirmed", "rejected", "cancelled"),
+        "confirmed": ("preparing", "cancelled"),
+        "preparing": ("ready", "cancelled"),
+        "ready": ("completed", "cancelled"),
+        "completed": (), "cancelled": (), "rejected": (),
+    }
+    if not isinstance(new_status, str) or new_status not in transitions:
+        raise HTTPException(400, "Invalid order status.")
+    if order.booking and new_status not in ("pending", "confirmed", "cancelled"):
+        raise HTTPException(409, "Use calendar actions for bookings.")
+    if not order.booking:
+        db.refresh(order, with_for_update=True)
+        if new_status != order.status and new_status not in transitions.get(order.status, ()):
+            raise HTTPException(409, f"Order is already {order.status}. Refresh before updating.")
+
     try:
         if order.booking:
             # Cancelling gave the time away, so it can only be taken back if it is still free.
@@ -370,14 +382,21 @@ async def update_order_status(
 
     # The new status is saved by now, so a failed notification is reported with it instead of raised.
     notification_error = None
-    if new_status != old_status and new_status in ["confirmed", "cancelled"] and order.customer:
+    if new_status != old_status and new_status != "pending" and order.customer:
         short_id = str(order.id)[:8]
         if order.booking:
             text = f"Your booking for {calendar.say_booking(order.booking)} has been {new_status}."
         elif new_status == "confirmed":
             text = f"Your order (ID: {short_id}) has been confirmed! Thank you for ordering with us."
         else:
-            text = f"Your order (ID: {short_id}) has been cancelled."
+            description = {
+                "preparing": "is being prepared",
+                "ready": "is ready",
+                "completed": "is complete. Thank you for shopping with us",
+                "rejected": "could not be accepted. Please contact us for alternatives",
+                "cancelled": "has been cancelled",
+            }
+            text = f"Your order (ID: {short_id}) {description[new_status]}."
         notification_error = await notify_order_customer(db, order, text)
 
     return OrderOut(

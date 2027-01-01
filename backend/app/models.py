@@ -428,3 +428,20 @@ class Campaign(Base):
     automatic: Mapped[bool]
     enabled: Mapped[bool]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=datetime.utcnow)
+
+
+class OrderAlert(Base):
+    """Created atomically with a customer-confirmed order request."""
+    __tablename__ = "order_alerts"
+    order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), primary_key=True)
+    due: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), index=True, nullable=True)
+    stage: Mapped[int] = mapped_column(default=0)
+    attempts: Mapped[int] = mapped_column(default=0)
+
+
+class AlertDevice(Base):
+    __tablename__ = "alert_devices"
+    fingerprint: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    business_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("businesses.id", ondelete="CASCADE"))
+    subscription: Mapped[bytes] = mapped_column(LargeBinary)

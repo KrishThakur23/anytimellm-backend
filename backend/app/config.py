@@ -47,6 +47,15 @@ class Settings(BaseSettings):
     PAYU_API_ORIGIN: str = ""
     PAYU_WEB_ORIGIN: str = ""
     GOOGLE_CLIENT_ID: str = Field(default="")
+    ORDER_VAPID_PRIVATE: str = ""
+    ORDER_VAPID_PUBLIC: str = ""
+    ORDER_VAPID_CONTACT: str = ""
+    ORDER_SMTP_HOST: str = ""
+    ORDER_SMTP_PORT: int = 587
+    ORDER_SMTP_USER: str = ""
+    ORDER_SMTP_PASSWORD: str = ""
+    ORDER_SMTP_FROM: str = ""
+    ORDER_EMAIL_RECIPIENTS: str = ""
 
 
     model_config = SettingsConfigDict(

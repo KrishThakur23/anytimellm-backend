@@ -37,7 +37,7 @@ def consent_column(field, bid):
 def directory(db, bid, segment="all", interest=""):
     orders = db.query(Order.customer_id, func.count().label("sales"),
                       func.max(Order.created_at).label("last_sale")).filter_by(
-        business_id=bid, status="confirmed").group_by(Order.customer_id).subquery()
+        business_id=bid).filter(Order.status.in_(("confirmed", "preparing", "ready", "completed"))).group_by(Order.customer_id).subquery()
     leads = db.query(Lead.customer_id).filter_by(business_id=bid)
     if interest:
         leads = leads.filter(func.lower(Lead.interest).contains(interest.lower(), autoescape=True))

@@ -36,3 +36,4 @@ tzdata
 
 cryptography>=42
 python-dateutil>=2.8.2
+pywebpush==2.5.0

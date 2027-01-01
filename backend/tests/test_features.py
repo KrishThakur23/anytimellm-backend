@@ -810,4 +810,4 @@ class ActionSafety(FeatureTest):
         self.assertFalse(self.orders())
 
 
-del WhatsAppTest, FeatureTest
+del WhatsAppTest
