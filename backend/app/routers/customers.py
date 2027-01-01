@@ -165,3 +165,43 @@ def remove(key: UUID, user: User = Depends(manager), db: Session = request_db):
     db.delete(owned(db, user, key))
     db.commit()
     return {"deleted": True}
+
+
+@router.get("/opportunities")
+def opportunities(user: User = Depends(get_current_user), db: Session = request_db):
+    """Use the same due dates and eligibility rules as the destination views."""
+    from app.models import Business, Conversation, Message
+    from app.services.calendar import local_now
+
+    bid = user.business_id
+    today = local_now(db.get(Business, bid)).date()
+    leads = db.query(Lead).filter_by(business_id=bid)
+    due = leads.filter(Lead.status.in_(("new", "contacted")), Lead.follow_up_on <= today)
+    count, valued, amount = due.with_entities(
+        func.count(), func.count(Lead.value), func.sum(Lead.value)).one()
+    # One observation per customer, starting at their first enquiry in the period.
+    cohort = leads.filter(Lead.created_at >= datetime.now(timezone.utc) - timedelta(days=30)).with_entities(
+        Lead.customer_id.label("customer"), func.min(Lead.created_at).label("since")
+    ).group_by(Lead.customer_id).subquery()
+    returned = db.query(Message.id).join(Conversation).filter(
+        Conversation.business_id == bid, Conversation.customer_id == cohort.c.customer,
+        Conversation.channel == "whatsapp", Message.sender == "customer",
+        Message.created_at > cohort.c.since,
+        ~func.lower(func.trim(Message.content)).in_(["join offers", "stop", "unsubscribe", "stop offers", "opt out"])
+    ).exists()
+    bought = db.query(Order.id).filter(
+        Order.business_id == bid, Order.customer_id == cohort.c.customer,
+        Order.created_at > cohort.c.since,
+        Order.status.in_(("confirmed", "preparing", "ready", "completed"))
+    ).exists()
+    from sqlalchemy import case
+    people, replies, buyers = db.query(func.count(), func.count(case((returned, 1))),
+                                      func.count(case((bought, 1)))).select_from(cohort).one()
+    groups = {}
+    if user.role in ("owner", "admin"):
+        for segment in ("recovery", "inactive"):
+            matches = directory(db, bid, segment)
+            numbers = subscribed(matches, bid).with_entities(Customer.phone_number).distinct()
+            groups[segment] = dict(matched=matches.count(), eligible=numbers.count())
+    return dict(due=count, valued=valued, amount=float(amount or 0), groups=groups,
+                people=people, replies=replies, buyers=buyers)
