@@ -53,11 +53,11 @@ def query_catalog_sql_tool(search_query: str, business_id: str) -> str:
         
         if query_text and query_text not in generic_words:
             stmt = stmt.filter(
-                Catalog.name.ilike(f"%{search_query}%") | 
+                Catalog.name.ilike(f"%{search_query}%") | Catalog.category.ilike(f"%{search_query}%") |
                 Catalog.description.ilike(f"%{search_query}%")
             )
             
-        results = stmt.limit(30).all()
+        results = stmt.order_by(Catalog.category, Catalog.name).limit(100).all()
         if not results:
             return f"No products or catalog items matching '{search_query}' were found in the structured catalog. If you think the menu or item is in an uploaded image or document, try calling query_vector_store_tool."
             
@@ -74,6 +74,7 @@ def query_catalog_sql_tool(search_query: str, business_id: str) -> str:
                 "category": item.category or ""
             }
             attrs = item.attributes or {}
+            item_data["currency"] = attrs.get("currency", "₹")
             if b_type == "clothing":
                 item_data["variants"] = attrs.get("variants", [])
                 item_data["available_sizes"] = attrs.get("sizes", [])

@@ -52,7 +52,7 @@ def order_metrics(db, business_id, since):
         if not isinstance(items, list):
             continue
         for item in items:
-            if not isinstance(item, dict):
+            if not isinstance(item, dict) or item.get("currency", "₹") != "₹":
                 continue
             name = str(item.get("name") or item.get("product") or item.get("item") or "Other")
             try:
@@ -263,7 +263,7 @@ def get_business_catalog(
     items = (
         db.query(Catalog)
         .filter(Catalog.business_id == business_id)
-        .order_by(Catalog.created_at.desc())
+        .order_by(Catalog.created_at.desc(), Catalog.id)
         .offset((page - 1) * limit)
         .limit(limit)
         .all()

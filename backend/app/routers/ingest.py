@@ -14,6 +14,7 @@ from app.services.parser import parser_registry
 from app.services.vector_db import index_document_text, delete_document_vectors
 from app.services.security import get_current_user, is_ssrf_safe_url
 from app.services.documents import MIME_TYPES
+from app.services.menu_import import FOOD, extract_menu, menu_text, sync_menu
 from app.services.analytics import log_conversion_event
 from app.services.permissions import check_document_limit
 from app.config import settings
@@ -133,6 +134,7 @@ async def upload_document_file(
             detail="You have reached the maximum number of documents allowed for your plan."
         )
 
+    restaurant = (business_type or biz.business_type or "").strip().casefold() in FOOD
     filename = file.filename or "unknown_file"
     ext = filename.split(".")[-1].lower() if "." in filename else "txt"
     
@@ -155,14 +157,24 @@ async def upload_document_file(
         # 2. Extract content using registered parsers
         parser = parser_registry.get_parser(ext)
         # Postgres can't store NUL characters, which some PDFs contain.
-        extracted_text = (await run_in_threadpool(parser.parse, file_bytes, filename)).replace("\0", "").strip()
+        dishes = None
+        visual = ext in {"png", "jpg", "jpeg", "pdf"}
+        if restaurant and visual:
+            dishes = await run_in_threadpool(extract_menu, file_bytes, ext, "")
+        if dishes:
+            extracted_text = menu_text(dishes)
+        else:
+            extracted_text = (await run_in_threadpool(parser.parse, file_bytes, filename)).replace("\0", "").strip()
+            if restaurant and not visual and extracted_text and not extracted_text.startswith("[Error"):
+                dishes = await run_in_threadpool(extract_menu, file_bytes, ext, extracted_text)
+
         
         can_share = ext in MIME_TYPES
         if extracted_text.startswith("[Error") or (not extracted_text and not can_share):
             raise ValueError(extracted_text or "No text could be extracted.")
             
         # Check document relevance via LLM if profile context is supplied
-        if extracted_text and business_name and business_type:
+        if not dishes and extracted_text and business_name and business_type:
             is_valid, reason = await validate_document_content(extracted_text, business_name, business_type)
             if not is_valid:
                 db_doc.status = "failed"
@@ -181,6 +193,10 @@ async def upload_document_file(
         db_doc.raw_content = extracted_text
         db_doc.summary = summary
         db_doc.status = "completed"
+        if dishes:
+            sync_menu(db, db_doc, dishes)
+        elif restaurant and dishes is None:
+            db_doc.summary = "Menu import unavailable. Check Product Catalog before taking orders. " + summary
         if can_share:
             db_doc.file = DocumentFile(content=file_bytes)
             db_doc.file_size = len(file_bytes)

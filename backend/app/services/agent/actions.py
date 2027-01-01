@@ -63,6 +63,8 @@ def order_lines(db, business, raw):
         if attrs.get("stock_quantity") is not None and qty > int(attrs["stock_quantity"]):
             raise CalendarError("There is not enough stock for that quantity.")
         item = {"name": entry.name, "quantity": qty}
+        if attrs.get("currency") in ("$", "€", "£"):
+            item["currency"] = attrs["currency"]
         if entry.price is not None:
             item["price"] = float(entry.price)
         if (business.business_type or "").lower() == "clothing" or "size" in line or "color" in line:
@@ -80,6 +82,8 @@ def order_lines(db, business, raw):
             item["date"] = tools.day_of(line["date"]).isoformat()
             item["time_slot"] = tools.time_of(line["time_slot"]).strftime("%H:%M")
         items.append(item)
+    if len({i.get("currency", "₹") for i in items}) > 1:
+        raise CalendarError("Please place separate orders for different currencies.")
     return items
 
 
@@ -93,9 +97,9 @@ def describe(items):
         else:
             amount = Decimal(str(item["price"])) * qty
             total += amount
-            lines.append(f"{qty} × {label} — ₹{amount:.2f}")
+            lines.append(f"{qty} × {label} — {item.get('currency', '₹')}{amount:.2f}")
     if items and all(i.get("price") is not None for i in items):
-        lines.append(f"Subtotal ₹{total:.2f}")
+        lines.append(f"Subtotal {items[0].get('currency', '₹')}{total:.2f}")
     return "\n".join(lines)
 
 
