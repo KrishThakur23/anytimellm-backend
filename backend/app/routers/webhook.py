@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import Business, Conversation, Document, Message, MetaInbox, PromotionConsent
+from app.services.agent.actions import workspace_enabled
 from app.services.agent import agent_graph
 from app.services.agent.graph import Takeover, ModelUnavailable
 from app.services.conversations import (
@@ -195,7 +196,9 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
             logger.warning(f"Pausing the AI in conversation {conversation_id}: {replies} replies in {LOOP_WINDOW}.")
             pause_ai(conversation, "possible_bot_loop")
 
+    enabled = workspace_enabled(db, business_id)
     should_answer = (
+        enabled and
         event.typed
         and not conversation.is_ai_paused
         and now - datetime.utcfromtimestamp(event.sent_at) <= MAX_REPLY_DELAY
@@ -209,7 +212,7 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
         if not save_event(db, conversation, event, sender="customer"):
             return
     if not should_answer:
-        if saved and not conversation.is_ai_paused:
+        if saved and enabled and not conversation.is_ai_paused:
             needs_review(db, conversation, "reply_failed")
         return
 
@@ -226,7 +229,7 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
         document_failed = False
         for document in documents:
             db.refresh(conversation)
-            if conversation.is_ai_paused or conversation.status != "active":
+            if conversation.is_ai_paused or conversation.status != "active" or not workspace_enabled(db, business_id):
                 return
             checkpoint(db, event, "working")
             db.commit()
@@ -242,7 +245,7 @@ async def handle_customer_message(db: Session, event: WhatsAppEvent, saved=None)
                 db.commit()
             return
         db.refresh(conversation)
-        if conversation.is_ai_paused or conversation.status != "active":
+        if conversation.is_ai_paused or conversation.status != "active" or not workspace_enabled(db, business_id):
             return
         if document_failed:
             pause_ai(conversation, "document_failed")

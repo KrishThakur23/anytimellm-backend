@@ -11,7 +11,7 @@ from typing import List
 from sqlalchemy import func, select, true, tuple_
 from app.database import request_db
 from app.models import MetaConnection, Booking, Business, CalendarSettings, Catalog, Order, Conversation, Message, Document
-from app.schemas import BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
+from app.schemas import BusinessPatch, BusinessOut, CatalogCreate, CatalogOut, OrderOut, ConversationOut, MessageOut, MessageCreate, PaginatedCatalog, PaginatedOrder, PaginatedConversation, InitiateChatRequest
 from app.services import calendar
 from app.services.leads import record_human_reply
 from app.services.conversations import find_whatsapp_conversation, resume_ai, add_agent_message, notify_order_customer, open_whatsapp_conversation, pause_ai
@@ -173,14 +173,16 @@ def get_business_stats(
 @router.patch("/{business_id}/settings", response_model=BusinessOut)
 def update_business_settings(
     business_id: UUID,
-    payload: dict,
+    changes: BusinessPatch,
     current_user = Depends(get_current_user),
     db: Session = request_db
 ):
-    """Update custom API settings (system prompt, model, temperature, etc.) for a business."""
+    if current_user.role not in ("owner", "admin"):
+        raise HTTPException(status_code=403, detail="Only owners and admins can change settings.")
+    payload = changes.model_dump(exclude_unset=True)
     if current_user.business_id != business_id:
         raise HTTPException(status_code=403, detail="Not authorized to access this business.")
-    biz = db.query(Business).filter(Business.id == business_id).first()
+    biz = db.query(Business).filter(Business.id == business_id).with_for_update().first()
     if not biz:
         raise HTTPException(status_code=404, detail="Business not found.")
     

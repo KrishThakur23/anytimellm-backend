@@ -103,10 +103,19 @@ def describe(items):
     return "\n".join(lines)
 
 
+def workspace_enabled(db, business_id):
+    prefs = db.query(Business.api_settings).filter_by(id=business_id).scalar()
+    return prefs is not None and prefs.get("ai_enabled") is not False
+
+
 def prepare(db, chat, name, args):
     """Stage changes in the caller's transaction. Return the terms and receipt."""
     biz = db.get(Business, chat.business_id)
+    if not biz or (biz.api_settings or {}).get("ai_enabled") is False:
+        raise CalendarError("Automatic replies are paused.")
     if name == "place_order_tool":
+        if (biz.api_settings or {}).get("accept_orders") is False:
+            raise CalendarError("New catalog orders require help from the team.")
         if (biz.business_type or "").strip().lower() in {"real estate", "property", "real_estate", "realestate"}:
             raise CalendarError("Offer a viewing or a call with an advisor instead of placing a property order.")
         items = order_lines(db, biz, args["order_items_json"])

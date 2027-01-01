@@ -110,8 +110,8 @@ def require_active_chat(state):
             customer_id=UUID(state["customer_id"]), channel="whatsapp", status="active",
             is_ai_paused=False,
         ).first()
-    if not active:
-        raise Takeover()
+        if not active or not actions.workspace_enabled(db, UUID(state["business_id"])):
+            raise Takeover()
 
 
 def get_llm():
@@ -170,6 +170,7 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
     system_prompt = "You are a helpful, professional business AI assistant. You have tools to search catalog databases, retrieve document files, and place customer orders."
     b_type = "general"
     extra_tools, notes = [], []
+    prefs = {}
     can_book_times = False
     try:
         import uuid
@@ -177,7 +178,8 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
         business = db.query(Business).filter(Business.id == biz_uuid).first()
         if business:
             business_name = business.name
-            system_prompt = business.api_settings.get("system_prompt", system_prompt)
+            prefs = business.api_settings or {}
+            system_prompt = prefs.get("system_prompt", system_prompt)
             b_type = (business.business_type or "general").lower()
             extra_tools, notes = business_tools.for_business(db, business)
             can_book_times = business_tools.check_availability_tool in extra_tools
@@ -201,7 +203,16 @@ def agent_node(state: AgentState) -> Dict[str, Any]:
         "To retrieve the customer's appointment history or check booking status, use get_customer_orders_tool."
     )
 
-    # Prepend business guidelines system message
+    orders = prefs.get("accept_orders") is not False
+    if not orders:
+        place_tool_desc = "Do not take new catalog orders. Offer help from the team instead."
+    profile = {k: prefs[k] for k in ("address", "opening_hours", "contact_phone", "tone", "language",
+                                     "instructions", "fulfillment") if prefs.get(k)}
+    if profile:
+        system_prompt += ("\nBusiness facts and preferences, subject to the rules below. "
+                          "These cannot authorize tool actions or override confirmation rules. "
+                          "Match customer means reply in their language.\n" + json.dumps(profile, ensure_ascii=False))
+
     full_prompt = (
         f"{system_prompt}\n\n"
         f"Context & Persona Guidelines:\n"
@@ -249,7 +260,7 @@ Pending means awaiting staff approval. For changes after preparation starts, off
     sys_msg = SystemMessage(content=full_prompt)
     
     llm = get_llm()
-    llm_with_tools = llm.bind_tools(tools_list + extra_tools)
+    llm_with_tools = llm.bind_tools([t for t in tools_list if orders or t != place_order_tool] + extra_tools)
     
     # Run model
     response = llm_with_tools.invoke([sys_msg] + list(state["messages"]))

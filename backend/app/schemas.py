@@ -1,12 +1,28 @@
-from pydantic import BaseModel, Field, EmailStr, field_validator
+from pydantic import ConfigDict, StrictBool, BaseModel, Field, EmailStr, field_validator
 import re
 from uuid import UUID
 from datetime import datetime
-from typing import Optional, Dict, Any, List
+from typing import Literal, Optional, Dict, Any, List
 
 # Business / Tenant
 class BusinessCreate(BaseModel):
     name: str
+
+class BusinessPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(default="", min_length=1, max_length=100)
+    business_type: str | None = Field(default=None, max_length=50)
+    onboarding_status: Literal["whatsapp", "completed"] = "completed"
+    contact_phone: str = Field(default="", max_length=40)
+    address: str = Field(default="", max_length=240)
+    opening_hours: str = Field(default="", max_length=240)
+    ai_enabled: StrictBool = True
+    tone: Literal["Friendly", "Professional", "Concise", "Enthusiastic"] = "Friendly"
+    language: Literal["Match customer", "English", "Hindi", "Hinglish"] = "Match customer"
+    instructions: str = Field(default="", max_length=800)
+    accept_orders: StrictBool = True
+    fulfillment: str = Field(default="", max_length=500)
+
 
 class BusinessOut(BaseModel):
     id: UUID
@@ -162,6 +178,7 @@ class TokenOut(BaseModel):
     business_id: UUID
 
 class UserOut(BaseModel):
+    role: str = "member"
     id: UUID
     business_id: UUID
     email: str
