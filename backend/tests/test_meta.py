@@ -323,6 +323,16 @@ class Coexistence(WhatsAppTest):
         self.assertEqual(self.connect().status_code, 403)
         self.graph.assert_not_called()
 
+    def test_stale_staging_worker_does_not_acknowledge_message(self):
+        self.assertEqual(self.connect().status_code, 200)
+        self.use_staging()
+        with patch.object(settings, "META_STAGING_BUSINESS_ID", str(uuid4())):
+            self.assertEqual(self.notify().status_code, 503)
+            self.assertFalse(self.asked)
+        self.graph.side_effect = [{"messages": [{"id": "reply"+self.phone}]}]
+        self.assertEqual(self.notify().status_code, 200)
+        self.assertEqual(len(self.asked), 1)
+
     def test_wrong_number(self):
         self.payload["phone_number_id"] = "42"
         self.assertEqual(self.connect().status_code, 403)

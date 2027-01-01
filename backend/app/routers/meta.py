@@ -120,7 +120,15 @@ def enqueue(db, data, refresh):
             link = db.query(MetaConnection).filter_by(
                 waba=entry.get("id"), phone_id=phone_id, active=True
             ).first()
-            if not link or not meta_cloud.permitted(link.business_id, link.waba, link.phone_id):
+            if not link:
+                continue
+            if not meta_cloud.permitted(link.business_id, link.waba, link.phone_id):
+                # During a staging restart the running worker may still have the old workspace.
+                # Never acknowledge a dropped message for the configured test sender.
+                if (meta_cloud.staging() and phone_id == settings.META_STAGING_PHONE_ID
+                        and link.waba == settings.META_STAGING_WABA_ID):
+                    logger.error("Staging WhatsApp workspace mismatch. Reload the API configuration.")
+                    raise HTTPException(503, "Staging WhatsApp route unavailable.")
                 continue
             for status in value.get("statuses") or []:
                 if isinstance(status, dict) and status.get("status") == "failed":
